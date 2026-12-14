@@ -46,6 +46,8 @@ const BAR: f32 = 180.0;
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Quitting for real, past "keep running in the tray".
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// Passed to the copy a restart starts, with the version it was for.
+const UPDATED: &str = "--updated";
 /// Start again once closed, on the newly installed version.
 static RESTART: AtomicBool = AtomicBool::new(false);
 
@@ -664,7 +666,7 @@ impl EqCall {
                 State::UpToDate => ("Check for updates".to_owned(), "You have the newest version.".to_owned(), SOFT),
                 State::Available(tag) => (format!("Update to {tag}"), format!("{tag} is out."), LIME),
                 State::Installing(tag) => ("Downloading...".to_owned(), format!("Getting {tag}."), AMBER),
-                State::Ready(tag) => ("Restart EQcall".to_owned(), format!("{tag} is installed. Restart to use it."), LIME),
+                State::Ready(tag) => ("Restart EQcall".to_owned(), format!("{tag} is installed. EQcall restarts by itself once no party or music is on this PC."), LIME),
                 State::Failed(why) => ("Try again".to_owned(), why.clone(), RED),
             };
             if !note.is_empty() {
@@ -950,6 +952,40 @@ fn update_by_itself(updater: Updater, settings: Arc<Mutex<Settings>>, ctx: egui:
     });
 }
 
+/// Starts the new version once one is in place, as soon as no party, music or
+/// job on the phone would be cut off. A hidden window stays hidden.
+fn restart_when_free(
+    updater: Updater,
+    links: Arc<Mutex<remote::Links>>,
+    exe: Option<std::path::PathBuf>,
+    in_use: impl Fn() -> bool + Send + 'static,
+) {
+    let Some(exe) = exe else { return };
+    let before = std::env::args().skip_while(|a| a != UPDATED).nth(1);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let state = updater.state();
+            let Some(tag) = update::restart_for(&state, in_use(), before.as_deref()) else { continue };
+            let mut start = std::process::Command::new(&exe);
+            start.args([UPDATED, tag]);
+            if !tray::showing() {
+                start.arg("--tray");
+            }
+            tray::remove();
+            links.lock().unwrap_or_else(|e| e.into_inner()).drop_all();
+            tray::release();
+            match start.spawn() {
+                Ok(_) => std::process::exit(0),
+                Err(why) => {
+                    tracing::warn!(error = %why, "can't start the new version");
+                    return;
+                }
+            }
+        }
+    });
+}
+
 fn main() -> eframe::Result {
     // Kept now: an update renames the running file.
     let exe = std::env::current_exe().ok();
@@ -967,6 +1003,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([520.0, 600.0]),
         ..Default::default()
     };
+    let running = exe.clone();
     let ran = eframe::run_native(
         "EQcall",
         options,
@@ -983,6 +1020,21 @@ fn main() -> eframe::Result {
             let settings = Arc::new(Mutex::new(Settings::load()));
             let updater = Updater::default();
             update_by_itself(updater.clone(), settings.clone(), cc.egui_ctx.clone());
+            let (party, setup, pairing, screen) =
+                (Arc::<Mutex<Looked>>::default(), Setup::default(), Pairing::default(), Screen::default());
+            let in_use = {
+                let (session, party, setup, pairing, screen) =
+                    (session.clone(), party.clone(), setup.clone(), pairing.clone(), screen.clone());
+                move || {
+                    matches!(session.status(), Status::Live | Status::Connecting)
+                        || share_audio::shared().is_some()
+                        || party.lock().unwrap_or_else(|e| e.into_inner()).reading
+                        || setup.state() == setup::State::Working
+                        || matches!(pairing.state(), pair::State::Waiting(_))
+                        || screen.running()
+                }
+            };
+            restart_when_free(updater.clone(), links.clone(), running, in_use);
             watch_shortcuts(board.clone(), session.clone(), target.clone(), cc.egui_ctx.clone());
             Ok(Box::new(EqCall {
                 session,
@@ -994,15 +1046,15 @@ fn main() -> eframe::Result {
                 levels: [0.0; 3],
                 pictures: Pictures::load(&cc.egui_ctx),
                 links,
-                party: Default::default(),
+                party,
                 settings,
                 settings_open: false,
                 settings_problem: None,
                 at_startup: startup::enabled(),
                 updater,
-                setup: Setup::default(),
-                pairing: Pairing::default(),
-                screen: Screen::default(),
+                setup,
+                pairing,
+                screen,
                 screen_open: false,
                 screen_texture: None,
                 tray,

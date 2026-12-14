@@ -21,7 +21,7 @@ use windows::{
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
                 DestroyMenu, DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW,
-                GetWindowThreadProcessId, IsIconic, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
                 RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
                 ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
                 WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
@@ -232,6 +232,12 @@ pub fn hide() {
         // SAFETY: our own window.
         let _ = unsafe { ShowWindow(window, SW_HIDE) };
     }
+}
+
+/// Whether the window is on screen, not hidden in the tray or minimized.
+pub fn showing() -> bool {
+    // SAFETY: queries on our own window.
+    window().is_some_and(|window| unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() })
 }
 
 /// Closes the window, shown first so its loop wakes to notice.

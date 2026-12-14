@@ -161,6 +161,15 @@ impl Updater {
     }
 }
 
+/// The version to restart into now, if one is in place and nothing is in use.
+/// `just_restarted` is the one this copy was already restarted for.
+pub fn restart_for<'a>(state: &'a State, busy: bool, just_restarted: Option<&str>) -> Option<&'a str> {
+    match state {
+        State::Ready(tag) if !busy && just_restarted != Some(tag) => Some(tag),
+        _ => None,
+    }
+}
+
 /// Removes what the last update left behind.
 pub fn clean_up() {
     let beside = std::env::current_exe().ok().map(|exe| exe.with_extension("old"));
@@ -258,6 +267,17 @@ mod tests {
         swap(&exe, &folder.join("no such folder").join("EQcall.old")).unwrap();
         assert_eq!(std::fs::read_to_string(exe.with_extension("old")).unwrap(), "second");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_new_version_restarts_as_soon_as_nothing_is_in_use() {
+        let ready = State::Ready("v9".to_owned());
+        assert_eq!(restart_for(&ready, false, None), Some("v9"));
+        assert_eq!(restart_for(&ready, true, None), None, "a party or music is on");
+        assert_eq!(restart_for(&State::UpToDate, false, None), None);
+        // A release whose program doesn't say its own version would restart forever.
+        assert_eq!(restart_for(&ready, false, Some("v9")), None);
+        assert_eq!(restart_for(&ready, false, Some("v8")), Some("v9"));
     }
 
     #[test]
