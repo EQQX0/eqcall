@@ -17,7 +17,7 @@ Friends, your mic and music each have a level bar, a volume slider and a button 
 
 - **Run EQcall when Windows starts**, and whether it starts in the tray without the window.
 - **Keep running in the tray when closed.** Click the tray icon to bring the window back; its menu mutes, deafens and quits.
-- **Update automatically.** EQcall looks at this repository's releases when it starts and every six hours. A new version is downloaded and used from the next start, so an update never drops a party. The PC app also updates the phone app over adb.
+- **Update automatically.** EQcall looks at this repository's releases when it starts and every six hours. A new version is downloaded and used from the next start, so an update never drops a party, and that start deletes the old one. The PC app also updates the phone app over adb.
 
 A release is a tag such as `v0.2.0` with two files, `EQcall.exe` and `EQcall.apk`.
 
@@ -30,6 +30,8 @@ The party card shows the party's name and who is in it. Press **Refresh**: your 
 ## The phone app
 
 EQcall on the phone is a remote for the PC app. It shows where the party is and has the same controls: move the party or send it back, deafen, mute your mic, pause the music. No sound goes through it.
+
+**Set it up from the PC:** turn on USB or wireless debugging on the phone, then open **Settings** in EQcall on the PC and press **Set up**. It installs the app, allows its notification and lets it run in the background.
 
 It stays connected while closed, with a quiet notification, and comes back after the phone restarts. Tap **Keep running in the background** in the app and allow it, so the phone doesn't put it to sleep. To turn it off, force stop EQcall in the phone's app settings.
 

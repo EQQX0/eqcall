@@ -11,6 +11,7 @@ mod party;
 mod remote;
 mod session;
 mod settings;
+mod setup;
 mod share_audio;
 mod shortcuts;
 mod update;
@@ -23,7 +24,7 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::{platform::{startup, tray}, settings::Settings, update::{State, Updater}};
+use crate::{platform::{startup, tray}, settings::Settings, setup::Setup, update::{State, Updater}};
 use crate::{core::AudioOutputDevice, shortcuts::Action, shortcuts::SharedBoard, session::Session, session::Status, share_audio::App, share_audio::Source};
 
 const GROUND: Color32 = Color32::from_rgb(0x0E, 0x11, 0x16);
@@ -116,6 +117,7 @@ struct EqCall {
     settings_problem: Option<String>,
     at_startup: bool,
     updater: Updater,
+    setup: Setup,
     /// Whether there's a tray icon to come back from.
     tray: bool,
     /// Frames still to draw before hiding, when started in the tray.
@@ -474,7 +476,7 @@ impl EqCall {
         });
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    fn settings_page(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
         ui.spacing_mut().interact_size.y = 32.0;
         let mut settings = *self.settings.lock().unwrap_or_else(|e| e.into_inner());
         let before = settings;
@@ -499,6 +501,36 @@ impl EqCall {
             let keep = egui::Checkbox::new(&mut settings.close_to_tray, "Keep running in the tray when closed");
             ui.add_enabled(self.tray, keep);
             ui.label(RichText::new("Quit from the tray icon's menu.").color(SOFT));
+        });
+
+        let setting_up = self.setup.state();
+        card(ui, "Phone", &mut |ui| {
+            ui.label(RichText::new("Installs the phone app over USB or wireless debugging, allows its notification and lets it run in the background.").color(SOFT));
+            let text = match (&setting_up, phone) {
+                (setup::State::Working, _) => "Setting up...".to_owned(),
+                (_, Some(phone)) => format!("Set up {}", phone.model.replace('_', " ")),
+                (_, None) => "Set up phone".to_owned(),
+            };
+            let enabled = phone.is_some() && setting_up != setup::State::Working;
+            let button = egui::Button::new(RichText::new(text).color(INK)).fill(RAISED).corner_radius(8);
+            if ui.add_enabled_ui(enabled, |ui| ui.add_sized([200.0, 36.0], button)).inner.clicked()
+                && let Some(phone) = phone
+            {
+                let ctx = ui.ctx().clone();
+                self.setup.start(phone.serial.clone(), move || ctx.request_repaint());
+            }
+            match &setting_up {
+                setup::State::Done => {
+                    ui.label(RichText::new("The phone is set up.").color(LIME));
+                }
+                setup::State::Failed(why) => {
+                    ui.label(RichText::new(why).color(RED));
+                }
+                setup::State::Idle | setup::State::Working => {}
+            }
+            if phone.is_none() {
+                ui.label(RichText::new("No phone. Turn on USB or wireless debugging on it.").color(AMBER));
+            }
         });
 
         let state = self.updater.state();
@@ -613,7 +645,7 @@ impl eframe::App for EqCall {
             });
             ui.add_space(8.0);
             if self.settings_open {
-                self.settings_page(ui);
+                self.settings_page(ui, picked.as_ref());
                 return;
             }
 
@@ -776,6 +808,7 @@ fn main() -> eframe::Result {
                 settings_problem: None,
                 at_startup: startup::enabled(),
                 updater,
+                setup: Setup::default(),
                 tray,
                 hide_in: if hidden && tray { 2 } else { 0 },
             }))

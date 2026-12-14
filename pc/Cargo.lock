@@ -796,7 +796,7 @@ checksum = "d0ae6efb3ef44405ea764cb736c6886414b9b9dc4cc0ffb6fb0fb68dbc42da64"
 
 [[package]]
 name = "eqcall"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "eframe",
  "serde",
