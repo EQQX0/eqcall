@@ -7,6 +7,7 @@ mod adb;
 mod core;
 #[path = "win/mod.rs"]
 mod platform;
+mod remote;
 mod session;
 mod settings;
 mod share_audio;
@@ -33,6 +34,49 @@ const RED: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x8F);
 /// The height of a level bar and its slider.
 const BAR: f32 = 180.0;
 
+const MARK: &[u8] = include_bytes!("../../art/mark.png");
+
+/// The drawings from `art/`, ready to paint.
+struct Pictures {
+    mark: egui::TextureHandle,
+    friends: egui::TextureHandle,
+    mic: egui::TextureHandle,
+    music: egui::TextureHandle,
+    /// Eight frames side by side.
+    wave: egui::TextureHandle,
+}
+
+impl Pictures {
+    fn load(ctx: &egui::Context) -> Self {
+        let load = |name: &str, png: &[u8]| {
+            // Built into the program, so it always decodes.
+            let icon = eframe::icon_data::from_png_bytes(png).expect("a PNG from art/");
+            let size = [icon.width as usize, icon.height as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+            ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+        };
+        Self {
+            mark: load("mark", MARK),
+            friends: load("friends", include_bytes!("../../art/friends.png")),
+            mic: load("mic", include_bytes!("../../art/mic.png")),
+            music: load("music", include_bytes!("../../art/music.png")),
+            wave: load("wave", include_bytes!("../../art/wave.png")),
+        }
+    }
+}
+
+fn picture(ui: &mut egui::Ui, texture: &egui::TextureHandle, side: f32) {
+    ui.add(egui::Image::new(egui::load::SizedTexture::new(texture, [side, side])));
+}
+
+/// The moving bars shown while the party is on this PC.
+fn wave(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+    let frame = (ui.input(|i| i.time) * 8.0) as u32 % 8;
+    let left = frame as f32 / 8.0;
+    let uv = egui::Rect::from_min_max([left, 0.0].into(), [left + 0.125, 1.0].into());
+    ui.add(egui::Image::new(egui::load::SizedTexture::new(texture, [36.0, 24.0])).uv(uv));
+}
+
 /// What a background thread keeps looking up.
 #[derive(Default)]
 struct Found {
@@ -54,9 +98,16 @@ struct EqCall {
     board: SharedBoard,
     /// The serial the party shortcut moves it from.
     target: Arc<Mutex<Option<String>>>,
+    pictures: Pictures,
+    links: Arc<Mutex<remote::Links>>,
 }
 
-fn look_around(found: Arc<Mutex<Found>>, ctx: egui::Context) {
+fn look_around(
+    found: Arc<Mutex<Found>>,
+    ctx: egui::Context,
+    session: Session,
+    links: Arc<Mutex<remote::Links>>,
+) {
     std::thread::spawn(move || {
         loop {
             let (phones, problem) = match adb::phones() {
@@ -66,11 +117,49 @@ fn look_around(found: Arc<Mutex<Found>>, ctx: egui::Context) {
             let mics = platform::audio::input_devices();
             let speakers = platform::audio::output_devices();
             let apps = share_audio::apps();
-            *found.lock().unwrap_or_else(|e| e.into_inner()) = Found { phones, problem, mics, speakers, apps };
+            *found.lock().unwrap_or_else(|e| e.into_inner()) =
+                Found { phones: phones.clone(), problem, mics, speakers, apps };
             ctx.request_repaint();
+            link_phones(&mut links.lock().unwrap_or_else(|e| e.into_inner()), &phones, &session, &ctx);
             std::thread::sleep(Duration::from_secs(3));
         }
     });
+}
+
+/// What the phone app shows: the party, then mic muted, friends muted and music shared.
+fn state_line(session: &Session) -> String {
+    let (party, why) = match session.status() {
+        Status::Off => ("off", String::new()),
+        Status::Connecting => ("connecting", String::new()),
+        Status::Live => ("live", String::new()),
+        Status::Failed(why) => ("failed", why.replace(['\r', '\n'], " ")),
+    };
+    let on = [share_audio::muted(), share_audio::friends_muted(), share_audio::shared().is_some()];
+    let [mic, friends, music] = on.map(u8::from);
+    format!("{party} {mic} {friends} {music} {why}")
+}
+
+fn link_phones(links: &mut remote::Links, phones: &[adb::Phone], session: &Session, ctx: &egui::Context) {
+    let (shown, session, ctx) = (session.clone(), session.clone(), ctx.clone());
+    links.tend(
+        phones,
+        move || state_line(&shown),
+        move |serial, action| act(action, &session, Some(serial.to_owned()), &ctx),
+    );
+}
+
+/// What a shortcut or a button on the phone does.
+fn act(action: Action, session: &Session, serial: Option<String>, ctx: &egui::Context) {
+    match action {
+        Action::Mic => share_audio::set_muted(!share_audio::muted()),
+        Action::Friends => share_audio::set_friends_muted(!share_audio::friends_muted()),
+        Action::Music => share_audio::stop(),
+        Action::Party => {
+            let ctx = ctx.clone();
+            session.toggle(serial, move || ctx.request_repaint());
+        }
+    }
+    ctx.request_repaint();
 }
 
 /// A live level bar, as tall as the slider beside it.
@@ -137,10 +226,17 @@ fn foot(ui: &mut egui::Ui, text: &str, alarm: bool, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 44.0], button)).inner.clicked()
 }
 
-fn strip(ui: &mut egui::Ui, name: &str, color: Color32, add: impl FnOnce(&mut egui::Ui)) {
+fn strip(
+    ui: &mut egui::Ui,
+    icon: &egui::TextureHandle,
+    name: &str,
+    color: Color32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical_centered(|ui| {
+            picture(ui, icon, 40.0);
             ui.label(RichText::new(name).size(16.0).strong().color(color));
             add(ui);
         });
@@ -154,8 +250,9 @@ fn choices(devices: &[AudioOutputDevice]) -> Vec<(String, String)> {
 impl EqCall {
     fn mixer(&mut self, ui: &mut egui::Ui, found: &Found) {
         let [friends_level, mic_level, music_level] = self.levels;
+        let icons = [&self.pictures.friends, &self.pictures.mic, &self.pictures.music].map(Clone::clone);
         ui.columns(3, |columns| {
-            strip(&mut columns[0], "Friends", CYAN, |ui| {
+            strip(&mut columns[0], &icons[0], "Friends", LIME, |ui| {
                 let speakers = self.session.speakers();
                 let list = choices(&found.speakers);
                 if let Some(id) = picker(ui, "speakers", "Default speakers", speakers.as_deref(), &list) {
@@ -173,7 +270,7 @@ impl EqCall {
                 }
             });
 
-            strip(&mut columns[1], "Your mic", LIME, |ui| {
+            strip(&mut columns[1], &icons[1], "Your mic", CYAN, |ui| {
                 let mic = self.session.mic();
                 let list = choices(&found.mics);
                 if let Some(id) = picker(ui, "mic", "Default mic", mic.as_deref(), &list) {
@@ -191,7 +288,7 @@ impl EqCall {
                 }
             });
 
-            strip(&mut columns[2], "Music", AMBER, |ui| {
+            strip(&mut columns[2], &icons[2], "Music", AMBER, |ui| {
                 let shared = share_audio::shared();
                 let list: Vec<_> = found.apps.iter().map(|a| (a.name.clone(), a.name.clone())).collect();
                 if let Some(name) = picker(ui, "app", "Share an app", shared.as_deref(), &list) {
@@ -292,6 +389,7 @@ impl eframe::App for EqCall {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
+                picture(ui, &self.pictures.mark, 36.0);
                 ui.label(RichText::new("EQcall").size(26.0).strong().color(INK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = picked.as_ref().map_or_else(|| "No phone".to_owned(), adb::Phone::label);
@@ -318,7 +416,12 @@ impl eframe::App for EqCall {
             };
             egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(16).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(text).size(15.0).color(color));
+                ui.horizontal(|ui| {
+                    if status == Status::Live {
+                        wave(ui, &self.pictures.wave);
+                    }
+                    ui.label(RichText::new(text).size(15.0).color(color));
+                });
                 if let Some(problem) = &found.problem {
                     ui.label(RichText::new(problem).color(RED));
                 }
@@ -361,6 +464,10 @@ impl eframe::App for EqCall {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.stop();
         share_audio::stop();
+        // Busy pairing right now: the reverse dies with the cable anyway.
+        if let Ok(mut links) = self.links.try_lock() {
+            links.drop_all();
+        }
     }
 }
 
@@ -369,24 +476,20 @@ fn watch_shortcuts(board: SharedBoard, session: Session, target: Arc<Mutex<Optio
     let repaint = ctx.clone();
     shortcuts::watch(
         board,
-        move |action| match action {
-            Action::Mic => share_audio::set_muted(!share_audio::muted()),
-            Action::Friends => share_audio::set_friends_muted(!share_audio::friends_muted()),
-            Action::Music => share_audio::stop(),
-            Action::Party => {
-                let serial = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let ctx = ctx.clone();
-                session.toggle(serial, move || ctx.request_repaint());
-            }
+        move |action| {
+            let serial = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            act(action, &session, serial, &ctx);
         },
         move || repaint.request_repaint(),
     );
 }
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(MARK).expect("a PNG from art/");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([580.0, 790.0])
+            .with_icon(icon)
+            .with_inner_size([580.0, 840.0])
             .with_min_inner_size([520.0, 600.0]),
         ..Default::default()
     };
@@ -396,8 +499,9 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             let found = Arc::new(Mutex::new(Found::default()));
-            look_around(found.clone(), cc.egui_ctx.clone());
             let session = Session::default();
+            let links = Arc::new(Mutex::new(remote::Links::default()));
+            look_around(found.clone(), cc.egui_ctx.clone(), session.clone(), links.clone());
             let board = SharedBoard::default();
             shortcuts::lock(&board).shortcuts = shortcuts::Shortcuts::load();
             let target = Arc::new(Mutex::new(None));
@@ -410,6 +514,8 @@ fn main() -> eframe::Result {
                 phone: None,
                 music_problem: None,
                 levels: [0.0; 3],
+                pictures: Pictures::load(&cc.egui_ctx),
+                links,
             }))
         }),
     )

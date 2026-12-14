@@ -1,2 +1,4 @@
 pc/target/
 spike/
+phone/app/out/
+phone/app/*.apk
