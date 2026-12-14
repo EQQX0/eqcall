@@ -66,12 +66,16 @@ struct Shared {
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 static MIX: Mutex<Option<Mix>> = Mutex::new(None);
 static LEVEL: Mutex<u32> = Mutex::new(VOLUME);
+/// The app stays picked, but the others don't hear it.
+static PAUSED: Mutex<bool> = Mutex::new(false);
 
 /// The volumes of a chat or call on this PC, in percent (100 is as it comes).
 static FRIENDS: Mutex<u32> = Mutex::new(100);
 static MIC: Mutex<u32> = Mutex::new(100);
 static MUTED: Mutex<bool> = Mutex::new(false);
-static FRIENDS_MUTED: Mutex<bool> = Mutex::new(false);
+static DEAFENED: Mutex<bool> = Mutex::new(false);
+/// Whether the microphone was muted by hand, to go back to after deafen.
+static MUTED_BY_HAND: Mutex<bool> = Mutex::new(false);
 /// The loudest each source has been since its level was last read.
 static LEVELS: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 /// The quietest a level bar shows.
@@ -112,14 +116,19 @@ pub fn muted() -> bool {
 
 pub fn set_muted(muted: bool) {
     *lock(&MUTED) = muted;
+    *lock(&MUTED_BY_HAND) = muted;
 }
 
-pub fn friends_muted() -> bool {
-    *lock(&FRIENDS_MUTED)
+pub fn deafened() -> bool {
+    *lock(&DEAFENED)
 }
 
-pub fn set_friends_muted(muted: bool) {
-    *lock(&FRIENDS_MUTED) = muted;
+/// Friends off and the microphone with them; undone, the microphone is as
+/// it was left.
+pub fn set_deafened(deafened: bool) {
+    *lock(&DEAFENED) = deafened;
+    let by_hand = *lock(&MUTED_BY_HAND);
+    *lock(&MUTED) = deafened || by_hand;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +145,11 @@ pub fn meter(pcm: &[u8]) -> f32 {
     ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
 
+/// Whether a level is within 1 dB of full scale, where sound starts to distort.
+pub fn too_loud(level: f32) -> bool {
+    level > 1.0 + 1.0 / FLOOR_DB
+}
+
 fn note(source: Source, pcm: &[u8]) {
     let level = meter(pcm);
     let held = &mut lock(&LEVELS)[source as usize];
@@ -149,7 +163,7 @@ pub fn level(source: Source) -> f32 {
 
 /// What the other people's voices play at.
 pub fn hear(friends: &mut [u8]) {
-    scale(friends, if friends_muted() { 0 } else { friends_volume() });
+    scale(friends, if deafened() { 0 } else { friends_volume() });
     note(Source::Friends, friends);
 }
 
@@ -185,6 +199,9 @@ pub fn start(app: App) -> Result<(), String> {
     {
         *lock(&MIX) = Some(Mix::default());
         let capture = crate::platform::app_audio::Capture::start(app.id, |pcm| {
+            if paused() {
+                return;
+            }
             let mut shown = pcm.to_vec();
             scale(&mut shown, volume());
             note(Source::Music, &shown);
@@ -201,10 +218,24 @@ pub fn start(app: App) -> Result<(), String> {
 }
 
 pub fn stop() {
+    *lock(&PAUSED) = false;
     // Taken out before it goes: its thread may be waiting on MIX.
     let shared = lock(&SHARED).take();
     drop(shared);
     *lock(&MIX) = None;
+}
+
+pub fn paused() -> bool {
+    *lock(&PAUSED)
+}
+
+/// Holds the shared app's sound back, or lets it through again.
+pub fn set_paused(paused: bool) {
+    *lock(&PAUSED) = paused;
+    // What was waiting to be sent is old by the time it could go.
+    if let Some(mix) = lock(&MIX).as_mut() {
+        *mix = Mix::default();
+    }
 }
 
 /// The name of the app being shared.
@@ -222,6 +253,9 @@ pub fn set_volume(percent: u32) {
 
 /// Adds the shared app's sound to a piece of the microphone's, if one is shared.
 fn mix_into(mic: &mut [u8]) {
+    if paused() {
+        return;
+    }
     let volume = volume();
     if let Some(mix) = lock(&MIX).as_mut() {
         mix.add(mic, volume);
@@ -231,6 +265,9 @@ fn mix_into(mic: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by tests that change the mixer every test shares.
+    static MIXER: Mutex<()> = Mutex::new(());
 
     fn pcm(sample: i16) -> Vec<u8> {
         sample.to_le_bytes().repeat(160)
@@ -248,9 +285,18 @@ mod tests {
     }
 
     #[test]
+    fn only_sound_about_to_distort_is_too_loud() {
+        // Normal speech peaks, 3 dB under full scale.
+        assert!(!too_loud(meter(&pcm(23_197))));
+        assert!(too_loud(meter(&pcm(i16::MAX))));
+    }
+
+    #[test]
     fn muted_sources_read_zero() {
-        set_friends_muted(true);
-        set_muted(true);
+        let _turn = lock(&MIXER);
+        // Deafened, the microphone goes quiet too.
+        set_deafened(true);
+        assert!(muted());
         let (mut friends, mut mic) = (pcm(16384), pcm(16384));
         hear(&mut friends);
         speak(&mut mic);
@@ -259,12 +305,40 @@ mod tests {
         assert_eq!(level(Source::Friends), 0.0);
         assert_eq!(level(Source::Mic), 0.0);
 
-        set_friends_muted(false);
+        set_deafened(false);
+        assert!(!muted(), "the mic is back as it was");
+        // A mic muted by hand stays muted through it.
+        set_muted(true);
+        set_deafened(true);
+        set_deafened(false);
+        assert!(muted() && !deafened());
         set_muted(false);
         let mut friends = pcm(16384);
         hear(&mut friends);
         assert!(level(Source::Friends) > 0.8);
         assert_eq!(level(Source::Friends), 0.0, "a level is read once");
+    }
+
+    #[test]
+    fn paused_music_is_not_sent_and_comes_back_on_resume() {
+        let _turn = lock(&MIXER);
+        let play = || lock(&MIX).as_mut().unwrap().push(&pcm(10000).repeat(8));
+        let sent = || {
+            let mut mic = pcm(0);
+            mix_into(&mut mic);
+            mic != pcm(0)
+        };
+        *lock(&MIX) = Some(Mix::default());
+        play();
+        assert!(sent());
+        set_paused(true);
+        play();
+        assert!(!sent(), "paused");
+        set_paused(false);
+        assert!(!sent(), "what played during the pause is gone");
+        play();
+        assert!(sent());
+        *lock(&MIX) = None;
     }
 
     /// Needs a tone playing: `ffplay -nodisp -f lavfi -i sine=duration=30`.

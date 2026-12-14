@@ -9,11 +9,29 @@ The phone needs USB debugging or wireless debugging turned on, and Android 13 or
 1. Join a party in PS App on your phone.
 2. Open EQcall on your PC and press **Move party to PC**.
 
-Friends, your mic and music each have a level bar, a volume slider and a button to mute or stop. Each action also has a two-key shortcut (Ctrl + F9 to F12 to start with) that works while a game is in front; click a key in the window to change it.
+Friends, your mic and music each have a level bar, a volume slider and a button to mute or pause. To stop sharing an app, pick **Share an app** at the top of its list. The list holds the apps playing sound, then your other open apps. Each action also has a two-key shortcut (to start with: Alt + M mutes your mic, Alt + D deafens, Alt + End pauses the music, Alt + Enter moves the party) that works while a game is in front; click a key in the window to change it.
+
+## Settings, the tray and updates
+
+**Settings** holds the shortcuts and these switches:
+
+- **Run EQcall when Windows starts**, and whether it starts in the tray without the window.
+- **Keep running in the tray when closed.** Click the tray icon to bring the window back; its menu mutes, deafens and quits.
+- **Update automatically.** EQcall looks at this repository's releases when it starts and every six hours. A new version is downloaded and used from the next start, so an update never drops a party. The PC app also updates the phone app over adb.
+
+A release is a tag such as `v0.2.0` with two files, `EQcall.exe` and `EQcall.apk`.
+
+## Deafen and the party
+
+**Deafen** turns your friends off and mutes your mic. Press it again and your mic goes back to how it was.
+
+The party card shows the party's name and who is in it. Press **Refresh**: your phone opens PS App for a moment and EQcall reads the party screen. Your phone must be unlocked, and only the players on that screen are listed.
 
 ## The phone app
 
-EQcall on the phone is a remote for the PC app. It shows where the party is and has the same controls: move the party or send it back, mute friends, mute your mic, stop sharing music. No sound goes through it.
+EQcall on the phone is a remote for the PC app. It shows where the party is and has the same controls: move the party or send it back, deafen, mute your mic, pause the music. No sound goes through it.
+
+It stays connected while closed, with a quiet notification, and comes back after the phone restarts. Tap **Keep running in the background** in the app and allow it, so the phone doesn't put it to sleep. To turn it off, force stop EQcall in the phone's app settings.
 
 Install it, open EQcall on the PC with the phone plugged in, then open it on the phone. The PC links to it over adb with a secret that changes each time you start EQcall.
 

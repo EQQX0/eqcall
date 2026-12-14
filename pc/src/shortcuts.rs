@@ -79,8 +79,8 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Mic => "Mute mic",
-            Action::Friends => "Mute friends",
-            Action::Music => "Stop music",
+            Action::Friends => "Deafen",
+            Action::Music => "Pause music",
             Action::Party => "Move party",
         }
     }
@@ -94,9 +94,9 @@ pub type Key = u16;
 pub struct Shortcuts([[Key; 2]; 4]);
 
 impl Default for Shortcuts {
-    /// Ctrl with F9 to F12.
+    /// Alt with M, D, End and Enter.
     fn default() -> Self {
-        Shortcuts([[0x11, 0x78], [0x11, 0x79], [0x11, 0x7A], [0x11, 0x7B]])
+        Shortcuts([[0x12, 0x4D], [0x12, 0x44], [0x12, 0x23], [0x12, 0x0D]])
     }
 }
 
@@ -237,9 +237,16 @@ mod tests {
     }
 
     #[test]
+    fn the_shortcuts_to_start_with_are_alt_with_m_d_end_and_enter() {
+        let names = Action::ALL.map(|a| Shortcuts::default().get(a).map(name).join(" + "));
+        assert_eq!(names, ["Alt + M", "Alt + D", "Alt + End", "Alt + Enter"]);
+        assert_eq!(Action::Friends.label(), "Deafen");
+    }
+
+    #[test]
     fn shortcuts_survive_saving() {
         let mut shortcuts = Shortcuts::default();
-        shortcuts.set(Action::Mic, 1, 0x4D).unwrap();
+        shortcuts.set(Action::Mic, 1, 0x4E).unwrap();
         assert_eq!(Shortcuts::from_text(&shortcuts.to_text()), shortcuts);
         assert_eq!(Shortcuts::from_text("nonsense\n99999 1"), Shortcuts::default());
     }
@@ -247,7 +254,7 @@ mod tests {
     #[test]
     fn a_shortcut_needs_two_different_keys_nobody_else_has() {
         let mut shortcuts = Shortcuts::default();
-        assert!(shortcuts.set(Action::Mic, 1, 0x11).is_err(), "Ctrl + Ctrl");
+        assert!(shortcuts.set(Action::Mic, 1, 0x12).is_err(), "Alt + Alt");
         let friends = shortcuts.get(Action::Friends)[1];
         assert!(shortcuts.set(Action::Mic, 1, friends).is_err(), "taken by Friends");
         assert_eq!(shortcuts, Shortcuts::default());

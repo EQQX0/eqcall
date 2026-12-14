@@ -19,7 +19,12 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, HWND, LPARAM},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+            GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+        },
         Media::Audio::{
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
@@ -44,7 +49,7 @@ use windows::{
             Variant::VT_BLOB,
         },
     },
-    core::{IUnknown, Interface, Ref, implement},
+    core::{BOOL, IUnknown, Interface, Ref, implement},
 };
 
 use crate::share_audio::App;
@@ -147,22 +152,75 @@ fn title(pid: u32, file: &str) -> String {
         .unwrap_or_else(|| file.trim_end_matches(".exe").to_owned())
 }
 
-/// The apps with sound to share, by name, without this one.
+/// The processes with a window on the taskbar.
+fn windowed() -> Vec<u32> {
+    unsafe extern "system" fn take(window: HWND, out: LPARAM) -> BOOL {
+        // SAFETY: `out` is the Vec below, alive for the whole EnumWindows call.
+        let pids = unsafe { &mut *(out.0 as *mut Vec<u32>) };
+        // SAFETY: queries on the window Windows just handed over.
+        unsafe {
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            );
+            if IsWindowVisible(window).as_bool()
+                && cloaked == 0
+                && GetWindow(window, GW_OWNER).is_err()
+                && GetWindowTextLengthW(window) > 0
+                && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, Some(&mut pid));
+                pids.push(pid);
+            }
+        }
+        true.into()
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    // SAFETY: the callback only runs during this call, with the pointer to `pids`.
+    let _ = unsafe { EnumWindows(Some(take), LPARAM((&raw mut pids) as isize)) };
+    pids
+}
+
+/// Windows' own windows, and EQcall: nothing to share there.
+const NOT_APPS: [&str; 4] = ["explorer.exe", "applicationframehost.exe", "textinputhost.exe", "eqcall.exe"];
+
+/// The programs to offer: those playing now, then the others that have a window.
+/// A browser has no sound session until a page plays something.
+fn pick(playing: &[u32], windowed: &[u32], all: &HashMap<u32, (u32, String)>, own: u32) -> Vec<u32> {
+    let mut picked = Vec::new();
+    for &pid in playing.iter().chain(windowed) {
+        let pid = root(all, pid);
+        let offered = all.get(&pid).is_some_and(|(_, file)| !NOT_APPS.contains(&file.as_str()));
+        if pid != own && offered && !picked.contains(&pid) {
+            picked.push(pid);
+        }
+    }
+    picked
+}
+
+/// The apps there are to share, by name: the ones playing sound first.
 pub fn apps() -> Vec<App> {
-    let pids =
+    let playing =
         with_com(|| playing().inspect_err(|e| tracing::warn!(error = %e, "can't list sound sessions")))
             .and_then(Result::ok)
             .unwrap_or_default();
     let all = processes();
-    let own = std::process::id();
-    let mut roots: Vec<u32> = pids.into_iter().map(|p| root(&all, p)).filter(|&p| p != own).collect();
-    roots.sort_unstable();
-    roots.dedup();
-    let mut apps: Vec<App> = roots
+    let (own, windowed) = (std::process::id(), windowed());
+    let sounding = pick(&playing, &[], &all, own).len();
+    let mut apps: Vec<App> = pick(&playing, &windowed, &all, own)
         .into_iter()
         .filter_map(|id| all.get(&id).map(|(_, file)| App { id, name: title(id, file) }))
         .collect();
-    apps.sort_by_key(|a| a.name.to_lowercase());
+    let split = sounding.min(apps.len());
+    apps[..split].sort_by_key(|a| a.name.to_lowercase());
+    apps[split..].sort_by_key(|a| a.name.to_lowercase());
+    // One entry a name: the picker tells apps apart by it.
+    let mut seen = std::collections::HashSet::new();
+    apps.retain(|a| seen.insert(a.name.clone()));
     apps
 }
 
@@ -302,5 +360,50 @@ impl Drop for Capture {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_apps_are_listed_even_before_they_make_a_sound() {
+        let all: HashMap<u32, (u32, String)> = [
+            (10, 1, "chrome.exe"),
+            (11, 10, "chrome.exe"),
+            (20, 1, "explorer.exe"),
+            (30, 1, "spotify.exe"),
+            (40, 1, "applicationframehost.exe"),
+            (50, 1, "eqcall.exe"),
+            (99, 1, "eqcall.exe"),
+        ]
+        .map(|(pid, parent, name)| (pid, (parent, name.to_owned())))
+        .into();
+        // Spotify is playing; the rest only have windows. The one playing comes first.
+        assert_eq!(pick(&[30], &[11, 20, 30, 40, 50, 99], &all, 99), vec![30, 10]);
+    }
+
+    /// Needs ffmpeg's ffplay. Plays a short quiet tone.
+    #[test]
+    #[ignore]
+    fn sharing_an_app_that_is_still_silent_picks_up_its_sound_later() {
+        // Like a browser: the process picked is quiet, a child of it plays later.
+        let mut parent = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 3 127.0.0.1 >nul & ffplay -nodisp -autoexit -loglevel quiet -volume 30 -f lavfi -i sine=duration=3"])
+            .spawn()
+            .unwrap();
+        let loudest = std::sync::Arc::new(std::sync::Mutex::new(0.0f32));
+        let heard = loudest.clone();
+        let capture = Capture::start(parent.id(), move |pcm| {
+            let mut most = heard.lock().unwrap();
+            *most = most.max(crate::share_audio::meter(&pcm));
+        })
+        .unwrap();
+        parent.wait().unwrap();
+        drop(capture);
+        let level = *loudest.lock().unwrap();
+        println!("heard {level}");
+        assert!(level > 0.1);
     }
 }

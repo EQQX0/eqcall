@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.eqq.eqcall;
 
+import android.Manifest;
 import android.animation.ValueAnimator;
+import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.content.SharedPreferences;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -12,7 +15,11 @@ import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -23,27 +30,15 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.net.Socket;
-import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-
 /** Shows what the party is doing and presses the PC's controls. No sound passes here. */
 public class Main extends Activity {
     private static final int PANEL = 0xFF171B22, RAISED = 0xFF222833, INK = 0xFFF4F6F8, SOFT = 0xFFA7B0BD,
             LIME = 0xFFB7F34A, CYAN = 0xFF4AD8F3, AMBER = 0xFFFFB443, RED = 0xFFFF8A8F, GROUND = 0xFF0E1116;
 
-    private final ExecutorService sender = Executors.newSingleThreadExecutor();
-    private volatile Thread link;
-    private volatile Socket socket;
-
     private TextView status, hint;
     private ImageView wave;
     private AnimationDrawable moving;
-    private Button party, friends, mic, music;
+    private Button party, friends, mic, music, keep;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -76,7 +71,7 @@ public class Main extends Activity {
         card.addView(line);
         hint = text("", 14, SOFT);
         card.addView(hint, gap(8));
-        party = button(v -> send("party"));
+        party = button(v -> Link.send("party"));
         party.setTextSize(18);
         card.addView(party, gap(16));
         page.addView(card, gap(16));
@@ -84,6 +79,14 @@ public class Main extends Activity {
         friends = strip(page, R.drawable.friends, "Friends", LIME, "friends");
         mic = strip(page, R.drawable.mic, "Your mic", CYAN, "mic");
         music = strip(page, R.drawable.music, "Music", AMBER, "music");
+        keep = button(v -> askToStay());
+        paint(keep, "Keep running in the background", RAISED, INK, true);
+        page.addView(keep, gap(12));
+        // For the notification that shows the app is still running.
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 0);
+        }
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(page);
@@ -101,80 +104,48 @@ public class Main extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        link = new Thread(this::listen);
-        link.start();
+        Link.start(this);
+        Link.changed = () -> runOnUiThread(this::refresh);
+        refresh();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        link = null;
-        close(socket);
+        Link.changed = null;
     }
 
-    /** Stays connected to the PC while the app is on screen. */
-    private void listen() {
-        Thread me = Thread.currentThread();
-        while (link == me) {
-            SharedPreferences pc = getSharedPreferences("pc", 0);
-            String token = pc.getString("token", null);
-            if (token != null) {
-                try (Socket open = new Socket("127.0.0.1", pc.getInt("port", 0))) {
-                    socket = open;
-                    if (link != me) return;
-                    open.setSoTimeout(6000);
-                    open.getOutputStream().write((token + "\n").getBytes(StandardCharsets.UTF_8));
-                    BufferedReader lines = new BufferedReader(
-                            new InputStreamReader(open.getInputStream(), StandardCharsets.UTF_8));
-                    String said;
-                    while (link == me && (said = lines.readLine()) != null) {
-                        String state = said;
-                        runOnUiThread(() -> show(state));
-                    }
-                } catch (IOException e) {
-                    // The PC isn't there yet; try again.
-                }
-                socket = null;
-            }
-            runOnUiThread(this::away);
-            try {
-                Thread.sleep(1000);
-            } catch (InterruptedException e) {
-                return;
-            }
-        }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Also on the way back from Android's prompt.
+        boolean free = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+        keep.setVisibility(free ? View.GONE : View.VISIBLE);
     }
 
-    private void send(String command) {
-        sender.execute(() -> {
-            Socket open = socket;
-            if (open == null) return;
-            try {
-                open.getOutputStream().write((command + "\n").getBytes(StandardCharsets.UTF_8));
-            } catch (IOException e) {
-                close(open);
-            }
-        });
+    private void refresh() {
+        String line = Link.said;
+        if (line == null) away();
+        else show(line);
     }
 
-    private static void close(Socket open) {
-        try {
-            if (open != null) open.close();
-        } catch (IOException e) {
-            // Closed already.
-        }
+    /** Android's own prompt. Without it Samsung puts the app to sleep in the background. */
+    @SuppressLint("BatteryLife")
+    private void askToStay() {
+        startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + getPackageName())));
     }
 
     private void away() {
         say("Not connected to your PC", SOFT, "Open EQcall on the PC, with this phone plugged in.");
         move(false);
         paint(party, "Move party to PC", RAISED, SOFT, false);
-        paint(friends, "Mute", RAISED, SOFT, false);
+        paint(friends, "Deafen", RAISED, SOFT, false);
         paint(mic, "Mute", RAISED, SOFT, false);
-        paint(music, "Stop sharing", RAISED, SOFT, false);
+        paint(music, "Pause", RAISED, SOFT, false);
     }
 
-    /** One line from the PC: party, mic muted, friends muted, music shared, why it failed. */
+    /** One line from the PC: party, mic muted, deafened, music (2 is paused), why it failed. */
     private void show(String line) {
         String[] parts = line.split(" ", 5);
         if (parts.length < 4) return;
@@ -193,9 +164,14 @@ public class Main extends Activity {
             paint(party, state.equals("failed") ? "Try again" : "Move party to PC", LIME, GROUND, true);
         }
         muting(mic, parts[1].equals("1"));
-        muting(friends, parts[2].equals("1"));
-        boolean sharing = parts[3].equals("1");
-        paint(music, "Stop sharing", RAISED, sharing ? INK : SOFT, sharing);
+        boolean deaf = parts[2].equals("1");
+        paint(friends, deaf ? "Deafened" : "Deafen", deaf ? RED : RAISED, deaf ? GROUND : INK, true);
+        if (parts[3].equals("2")) {
+            paint(music, "Resume", RED, GROUND, true);
+        } else {
+            boolean sharing = parts[3].equals("1");
+            paint(music, "Pause", RAISED, sharing ? INK : SOFT, sharing);
+        }
     }
 
     private void muting(Button button, boolean muted) {
@@ -246,7 +222,7 @@ public class Main extends Activity {
         label.setTypeface(Typeface.DEFAULT_BOLD);
         label.setPadding(dp(12), 0, dp(8), 0);
         row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        Button button = button(v -> send(command));
+        Button button = button(v -> Link.send(command));
         // "Mute" alone doesn't say what it mutes.
         button.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override

@@ -13,5 +13,10 @@ public class Pair extends BroadcastReceiver {
                 .putInt("port", intent.getIntExtra("port", 0))
                 .putString("token", intent.getStringExtra("token"))
                 .apply();
+        try {
+            Link.start(context);
+        } catch (IllegalStateException e) {
+            // Android refuses from the background unless the app is left unrestricted.
+        }
     }
 }

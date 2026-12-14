@@ -7,19 +7,23 @@ mod adb;
 mod core;
 #[path = "win/mod.rs"]
 mod platform;
+mod party;
 mod remote;
 mod session;
 mod settings;
 mod share_audio;
 mod shortcuts;
+mod update;
 
 use std::{
-    sync::{Arc, Mutex},
+    collections::HashSet,
+    sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering},
     time::Duration,
 };
 
 use eframe::egui::{self, Color32, RichText};
 
+use crate::{platform::{startup, tray}, settings::Settings, update::{State, Updater}};
 use crate::{core::AudioOutputDevice, shortcuts::Action, shortcuts::SharedBoard, session::Session, session::Status, share_audio::App, share_audio::Source};
 
 const GROUND: Color32 = Color32::from_rgb(0x0E, 0x11, 0x16);
@@ -33,6 +37,12 @@ const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB4, 0x43);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x8F);
 /// The height of a level bar and its slider.
 const BAR: f32 = 180.0;
+/// How often a running EQcall looks for a newer version.
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Quitting for real, past "keep running in the tray".
+static QUIT: AtomicBool = AtomicBool::new(false);
+/// Start again once closed, on the newly installed version.
+static RESTART: AtomicBool = AtomicBool::new(false);
 
 const MARK: &[u8] = include_bytes!("../../art/mark.png");
 
@@ -100,6 +110,24 @@ struct EqCall {
     target: Arc<Mutex<Option<String>>>,
     pictures: Pictures,
     links: Arc<Mutex<remote::Links>>,
+    party: Arc<Mutex<Looked>>,
+    settings: Arc<Mutex<Settings>>,
+    settings_open: bool,
+    settings_problem: Option<String>,
+    at_startup: bool,
+    updater: Updater,
+    /// Whether there's a tray icon to come back from.
+    tray: bool,
+    /// Frames still to draw before hiding, when started in the tray.
+    hide_in: u8,
+}
+
+/// The last look at the party on the phone.
+#[derive(Default)]
+struct Looked {
+    party: Option<party::Party>,
+    problem: Option<String>,
+    reading: bool,
 }
 
 fn look_around(
@@ -107,8 +135,11 @@ fn look_around(
     ctx: egui::Context,
     session: Session,
     links: Arc<Mutex<remote::Links>>,
+    target: Arc<Mutex<Option<String>>>,
 ) {
     std::thread::spawn(move || {
+        // Phones whose app has been brought up to date since this start.
+        let mut updated = HashSet::new();
         loop {
             let (phones, problem) = match adb::phones() {
                 Ok(phones) => (phones, None),
@@ -120,13 +151,26 @@ fn look_around(
             *found.lock().unwrap_or_else(|e| e.into_inner()) =
                 Found { phones: phones.clone(), problem, mics, speakers, apps };
             ctx.request_repaint();
+            {
+                // A window that's hidden draws nothing, so the party shortcut's phone is set here too.
+                let mut target = target.lock().unwrap_or_else(|e| e.into_inner());
+                if !phones.iter().any(|p| Some(&p.serial) == target.as_ref()) {
+                    *target = phones.first().map(|p| p.serial.clone());
+                }
+            }
+            for phone in &phones {
+                if updated.insert(phone.serial.clone()) {
+                    update::update_phone(&phone.serial);
+                }
+            }
             link_phones(&mut links.lock().unwrap_or_else(|e| e.into_inner()), &phones, &session, &ctx);
             std::thread::sleep(Duration::from_secs(3));
         }
     });
 }
 
-/// What the phone app shows: the party, then mic muted, friends muted and music shared.
+/// What the phone app shows: the party, mic muted, deafened, then the music:
+/// 0 none shared, 1 shared, 2 paused.
 fn state_line(session: &Session) -> String {
     let (party, why) = match session.status() {
         Status::Off => ("off", String::new()),
@@ -134,8 +178,12 @@ fn state_line(session: &Session) -> String {
         Status::Live => ("live", String::new()),
         Status::Failed(why) => ("failed", why.replace(['\r', '\n'], " ")),
     };
-    let on = [share_audio::muted(), share_audio::friends_muted(), share_audio::shared().is_some()];
-    let [mic, friends, music] = on.map(u8::from);
+    let [mic, friends] = [share_audio::muted(), share_audio::deafened()].map(u8::from);
+    let music = match share_audio::shared() {
+        None => 0,
+        Some(_) if share_audio::paused() => 2,
+        Some(_) => 1,
+    };
     format!("{party} {mic} {friends} {music} {why}")
 }
 
@@ -152,8 +200,12 @@ fn link_phones(links: &mut remote::Links, phones: &[adb::Phone], session: &Sessi
 fn act(action: Action, session: &Session, serial: Option<String>, ctx: &egui::Context) {
     match action {
         Action::Mic => share_audio::set_muted(!share_audio::muted()),
-        Action::Friends => share_audio::set_friends_muted(!share_audio::friends_muted()),
-        Action::Music => share_audio::stop(),
+        Action::Friends => share_audio::set_deafened(!share_audio::deafened()),
+        Action::Music => {
+            if share_audio::shared().is_some() {
+                share_audio::set_paused(!share_audio::paused());
+            }
+        }
         Action::Party => {
             let ctx = ctx.clone();
             session.toggle(serial, move || ctx.request_repaint());
@@ -168,8 +220,7 @@ fn bar(ui: &mut egui::Ui, name: &str, level: f32) {
     ui.painter().rect_filled(rect, 4, RAISED);
     let mut fill = rect;
     fill.min.y = rect.max.y - rect.height() * level;
-    // The top 6 dB: nearly as loud as it goes.
-    ui.painter().rect_filled(fill, 4, if level > 0.875 { AMBER } else { LIME });
+    ui.painter().rect_filled(fill, 4, if share_audio::too_loud(level) { AMBER } else { LIME });
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, format!("{name} level"))
     });
@@ -264,9 +315,9 @@ impl EqCall {
                     share_audio::set_friends_volume(volume);
                 }
                 ui.add_space(8.0);
-                let muted = share_audio::friends_muted();
-                if foot(ui, if muted { "Muted" } else { "Mute" }, muted, true) {
-                    share_audio::set_friends_muted(!muted);
+                let deafened = share_audio::deafened();
+                if foot(ui, if deafened { "Deafened" } else { "Deafen" }, deafened, true) {
+                    share_audio::set_deafened(!deafened);
                 }
             });
 
@@ -303,8 +354,9 @@ impl EqCall {
                     share_audio::set_volume(volume);
                 }
                 ui.add_space(8.0);
-                if foot(ui, "Stop sharing", false, shared.is_some()) {
-                    self.stop_music();
+                let paused = share_audio::paused();
+                if foot(ui, if paused { "Resume" } else { "Pause" }, paused, shared.is_some()) {
+                    share_audio::set_paused(!paused);
                 }
                 if let Some(why) = &self.music_problem {
                     ui.label(RichText::new(why).color(RED));
@@ -316,6 +368,66 @@ impl EqCall {
     fn stop_music(&mut self) {
         share_audio::stop();
         self.music_problem = None;
+    }
+
+    /// The party's name and players, as PS App showed them at the last Refresh.
+    fn party_card(&self, ui: &mut egui::Ui, serial: Option<&str>) {
+        egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut looked = self.party.lock().unwrap_or_else(|e| e.into_inner());
+            let name = looked.party.as_ref().map_or("Party", |p| p.name.as_str());
+            let mut refresh = false;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = if looked.reading { "Reading..." } else { "Refresh" };
+                    let button = egui::Button::new(RichText::new(text).color(INK)).fill(RAISED).corner_radius(8);
+                    let enabled = serial.is_some() && !looked.reading;
+                    refresh = ui.add_enabled(enabled, button.min_size([96.0, 32.0].into())).clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let name = RichText::new(name).size(16.0).strong().color(INK);
+                        ui.add(egui::Label::new(name).truncate());
+                    });
+                });
+            });
+            match &looked.party {
+                Some(party) => {
+                    ui.label(RichText::new(format!("In party ({})", party.count)).color(SOFT));
+                    ui.horizontal_wrapped(|ui| {
+                        for player in &party.players {
+                            let (text, ink) = if player.owner {
+                                (format!("{} (owner)", player.name), LIME)
+                            } else {
+                                (player.name.clone(), INK)
+                            };
+                            egui::Frame::new().fill(RAISED).corner_radius(8).inner_margin(8).show(ui, |ui| {
+                                ui.label(RichText::new(text).color(ink));
+                            });
+                        }
+                    });
+                }
+                None => {
+                    ui.label(RichText::new("Refresh opens PS App on your phone for a moment.").color(SOFT));
+                }
+            }
+            if let Some(why) = &looked.problem {
+                ui.label(RichText::new(why).color(RED));
+            }
+            if refresh && let Some(serial) = serial.map(str::to_owned) {
+                looked.reading = true;
+                let (party, ctx) = (self.party.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let read = party::read(&serial);
+                    let mut looked = party.lock().unwrap_or_else(|e| e.into_inner());
+                    looked.reading = false;
+                    match read {
+                        Ok(found) => (looked.party, looked.problem) = (Some(found), None),
+                        // Old names would read as current ones.
+                        Err(why) => (looked.party, looked.problem) = (None, Some(why)),
+                    }
+                    ctx.request_repaint();
+                });
+            }
+        });
     }
 
     /// The two keys of each shortcut; clicking one changes it.
@@ -362,6 +474,74 @@ impl EqCall {
         });
     }
 
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().interact_size.y = 32.0;
+        let mut settings = *self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let before = settings;
+        let card = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(title).size(16.0).strong().color(INK));
+                add(ui);
+            });
+            ui.add_space(12.0);
+        };
+
+        card(ui, "General", &mut |ui| {
+            let mut at_startup = self.at_startup;
+            let toggled = ui.checkbox(&mut at_startup, "Run EQcall when Windows starts").changed();
+            let hidden = egui::Checkbox::new(&mut settings.start_in_tray, "Start in the tray, without the window");
+            let restyled = ui.add_enabled(at_startup && self.tray, hidden).changed();
+            if toggled || (restyled && at_startup) {
+                self.settings_problem = startup::set(at_startup, settings.start_in_tray).err();
+                self.at_startup = startup::enabled();
+            }
+            let keep = egui::Checkbox::new(&mut settings.close_to_tray, "Keep running in the tray when closed");
+            ui.add_enabled(self.tray, keep);
+            ui.label(RichText::new("Quit from the tray icon's menu.").color(SOFT));
+        });
+
+        let state = self.updater.state();
+        card(ui, "Updates", &mut |ui| {
+            ui.label(RichText::new(format!("Version {}", update::VERSION)).color(SOFT));
+            ui.checkbox(&mut settings.auto_update, "Update automatically");
+            let (button, note, ink) = match &state {
+                State::Unchecked => ("Check for updates".to_owned(), String::new(), SOFT),
+                State::Checking => ("Checking...".to_owned(), String::new(), SOFT),
+                State::UpToDate => ("Check for updates".to_owned(), "You have the newest version.".to_owned(), SOFT),
+                State::Available(tag) => (format!("Update to {tag}"), format!("{tag} is out."), LIME),
+                State::Installing(tag) => ("Downloading...".to_owned(), format!("Getting {tag}."), AMBER),
+                State::Ready(tag) => ("Restart EQcall".to_owned(), format!("{tag} is installed. Restart to use it."), LIME),
+                State::Failed(why) => ("Try again".to_owned(), why.clone(), RED),
+            };
+            if !note.is_empty() {
+                ui.label(RichText::new(note).color(ink));
+            }
+            let busy = matches!(state, State::Checking | State::Installing(_));
+            let pressed = egui::Button::new(RichText::new(button).color(INK)).fill(RAISED).corner_radius(8);
+            if ui.add_enabled_ui(!busy, |ui| ui.add_sized([200.0, 36.0], pressed)).inner.clicked() {
+                if matches!(state, State::Ready(_)) {
+                    RESTART.store(true, Ordering::Release);
+                    QUIT.store(true, Ordering::Release);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    let ctx = ui.ctx().clone();
+                    let install = matches!(state, State::Available(_)) || settings.auto_update;
+                    self.updater.check(install, move || ctx.request_repaint());
+                }
+            }
+        });
+
+        self.shortcut_card(ui);
+        if settings != before {
+            *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+            self.settings_problem = settings.save().err();
+        }
+        if let Some(why) = &self.settings_problem {
+            ui.label(RichText::new(why).color(RED));
+        }
+    }
+
     /// Takes the newest levels; a bar falls in two thirds of a second.
     fn follow_levels(&mut self, seconds: f32) {
         let sources = [Source::Friends, Source::Mic, Source::Music];
@@ -373,6 +553,20 @@ impl EqCall {
 
 impl eframe::App for EqCall {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let keep = self.tray && self.settings.lock().unwrap_or_else(|e| e.into_inner()).close_to_tray;
+        if keep && !QUIT.load(Ordering::Acquire) && ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide();
+        }
+        // Not on the first frame: the window is shown after it's drawn.
+        if self.hide_in > 0 {
+            self.hide_in -= 1;
+            if self.hide_in == 0 {
+                tray::hide();
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         let found = self.found.clone();
         let found = found.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.session.status();
@@ -392,6 +586,20 @@ impl eframe::App for EqCall {
                 picture(ui, &self.pictures.mark, 36.0);
                 ui.label(RichText::new("EQcall").size(26.0).strong().color(INK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let news = matches!(self.updater.state(), State::Available(_) | State::Ready(_));
+                    let (text, fill, ink) = match (self.settings_open, news) {
+                        (true, _) => ("Back", RAISED, INK),
+                        (false, true) => ("Settings: update", LIME, GROUND),
+                        (false, false) => ("Settings", RAISED, INK),
+                    };
+                    let button = egui::Button::new(RichText::new(text).color(ink))
+                        .fill(fill)
+                        .corner_radius(8)
+                        .min_size([0.0, 32.0].into());
+                    if ui.add(button).clicked() {
+                        self.settings_open = !self.settings_open;
+                        self.at_startup = startup::enabled();
+                    }
                     let label = picked.as_ref().map_or_else(|| "No phone".to_owned(), adb::Phone::label);
                     egui::ComboBox::from_id_salt("phone").selected_text(label).show_ui(ui, |ui| {
                         for phone in &found.phones {
@@ -404,6 +612,10 @@ impl eframe::App for EqCall {
                 });
             });
             ui.add_space(8.0);
+            if self.settings_open {
+                self.settings_page(ui);
+                return;
+            }
 
             let (text, color) = match &status {
                 Status::Off if picked.is_none() => {
@@ -449,10 +661,10 @@ impl eframe::App for EqCall {
                     }
                 }
             });
-            ui.add_space(16.0);
-            self.mixer(ui, &found);
             ui.add_space(12.0);
-            self.shortcut_card(ui);
+            self.party_card(ui, picked.as_ref().map(|p| p.serial.as_str()));
+            ui.add_space(12.0);
+            self.mixer(ui, &found);
             });
         });
         let moving = status == Status::Live
@@ -462,6 +674,7 @@ impl eframe::App for EqCall {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        tray::remove();
         self.session.stop();
         share_audio::stop();
         // Busy pairing right now: the reverse dies with the cable anyway.
@@ -484,27 +697,68 @@ fn watch_shortcuts(board: SharedBoard, session: Session, target: Arc<Mutex<Optio
     );
 }
 
+/// The icon by the clock and what its menu does.
+fn start_tray(session: Session, target: Arc<Mutex<Option<String>>>, ctx: egui::Context) -> bool {
+    tray::start(move |pick| {
+        let serial = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match pick {
+            tray::Pick::Open => tray::show(),
+            tray::Pick::Mic => act(Action::Mic, &session, serial, &ctx),
+            tray::Pick::Deafen => act(Action::Friends, &session, serial, &ctx),
+            tray::Pick::Quit => {
+                QUIT.store(true, Ordering::Release);
+                tray::close();
+            }
+        }
+    })
+}
+
+/// Looks for updates now and then, while that's turned on.
+fn update_by_itself(updater: Updater, settings: Arc<Mutex<Settings>>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        loop {
+            if settings.lock().unwrap_or_else(|e| e.into_inner()).auto_update {
+                let ctx = ctx.clone();
+                updater.check(true, move || ctx.request_repaint());
+            }
+            std::thread::sleep(UPDATE_EVERY);
+        }
+    });
+}
+
 fn main() -> eframe::Result {
+    // Kept now: an update renames the running file.
+    let exe = std::env::current_exe().ok();
+    if !tray::only_copy() {
+        tray::show_other();
+        return Ok(());
+    }
+    update::clean_up();
+    let hidden = std::env::args().any(|a| a == "--tray");
     let icon = eframe::icon_data::from_png_bytes(MARK).expect("a PNG from art/");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([580.0, 840.0])
+            .with_inner_size([580.0, 780.0])
             .with_min_inner_size([520.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "EQcall",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             let found = Arc::new(Mutex::new(Found::default()));
             let session = Session::default();
             let links = Arc::new(Mutex::new(remote::Links::default()));
-            look_around(found.clone(), cc.egui_ctx.clone(), session.clone(), links.clone());
+            let target = Arc::new(Mutex::new(None));
+            look_around(found.clone(), cc.egui_ctx.clone(), session.clone(), links.clone(), target.clone());
             let board = SharedBoard::default();
             shortcuts::lock(&board).shortcuts = shortcuts::Shortcuts::load();
-            let target = Arc::new(Mutex::new(None));
+            let tray = start_tray(session.clone(), target.clone(), cc.egui_ctx.clone());
+            let settings = Arc::new(Mutex::new(Settings::load()));
+            let updater = Updater::default();
+            update_by_itself(updater.clone(), settings.clone(), cc.egui_ctx.clone());
             watch_shortcuts(board.clone(), session.clone(), target.clone(), cc.egui_ctx.clone());
             Ok(Box::new(EqCall {
                 session,
@@ -516,7 +770,24 @@ fn main() -> eframe::Result {
                 levels: [0.0; 3],
                 pictures: Pictures::load(&cc.egui_ctx),
                 links,
+                party: Default::default(),
+                settings,
+                settings_open: false,
+                settings_problem: None,
+                at_startup: startup::enabled(),
+                updater,
+                tray,
+                hide_in: if hidden && tray { 2 } else { 0 },
             }))
         }),
-    )
+    );
+    if RESTART.load(Ordering::Acquire)
+        && let Some(exe) = exe
+    {
+        tray::release();
+        if let Err(why) = std::process::Command::new(exe).spawn() {
+            tracing::warn!(error = %why, "can't start the new version");
+        }
+    }
+    ran
 }
