@@ -133,8 +133,45 @@ struct EqCall {
 #[derive(Default)]
 struct Looked {
     party: Option<party::Party>,
+    /// The parties PS App listed at the last Find parties.
+    parties: Option<Vec<party::Listed>>,
     problem: Option<String>,
+    /// PS App is being driven right now.
     reading: bool,
+}
+
+/// What a press on the party card asks of PS App.
+enum PartyJob {
+    Read,
+    List,
+    Join(String),
+}
+
+/// Does `job` on the phone, on its own thread.
+fn party_job(looked: Arc<Mutex<Looked>>, serial: String, job: PartyJob, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let lock = || looked.lock().unwrap_or_else(|e| e.into_inner());
+        match job {
+            PartyJob::Read => match party::read(&serial) {
+                Ok(found) => (lock().party, lock().problem) = (Some(found), None),
+                // Old names would read as current ones.
+                Err(why) => (lock().party, lock().problem) = (None, Some(why)),
+            },
+            PartyJob::List => match party::list(&serial) {
+                Ok(found) => (lock().parties, lock().problem) = (Some(found), None),
+                Err(why) => (lock().parties, lock().problem) = (None, Some(why)),
+            },
+            PartyJob::Join(name) => {
+                let joined = party::join(&serial, &name);
+                // The list says who's where, which has just changed.
+                let party = joined.is_ok().then(|| party::read(&serial).ok()).flatten();
+                let mut looked = lock();
+                (looked.party, looked.parties, looked.problem) = (party, None, joined.err());
+            }
+        }
+        lock().reading = false;
+        ctx.request_repaint();
+    });
 }
 
 fn look_around(
@@ -383,13 +420,14 @@ impl EqCall {
             ui.set_width(ui.available_width());
             let mut looked = self.party.lock().unwrap_or_else(|e| e.into_inner());
             let name = looked.party.as_ref().map_or("Party", |p| p.name.as_str());
-            let mut refresh = false;
+            let mut job = None;
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let text = if looked.reading { "Reading..." } else { "Refresh" };
-                    let button = egui::Button::new(RichText::new(text).color(INK)).fill(RAISED).corner_radius(8);
+                                        let button = egui::Button::new(RichText::new("Refresh").color(INK)).fill(RAISED).corner_radius(8);
                     let enabled = serial.is_some() && !looked.reading;
-                    refresh = ui.add_enabled(enabled, button.min_size([96.0, 32.0].into())).clicked();
+                    if ui.add_enabled(enabled, button.min_size([96.0, 32.0].into())).clicked() {
+                        job = Some(PartyJob::Read);
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let name = RichText::new(name).size(16.0).strong().color(INK);
                         ui.add(egui::Label::new(name).truncate());
@@ -416,23 +454,50 @@ impl EqCall {
                     ui.label(RichText::new("Refresh opens PS App on your phone for a moment.").color(SOFT));
                 }
             }
+            ui.add_space(8.0);
+            let enabled = serial.is_some() && !looked.reading;
+            let find = egui::Button::new(RichText::new("Find parties").color(INK)).fill(RAISED).corner_radius(8);
+            let width = ui.available_width();
+            if ui.add_enabled_ui(enabled, |ui| ui.add_sized([width, 32.0], find)).inner.clicked() {
+                job = Some(PartyJob::List);
+            }
+            for listed in looked.parties.iter().flatten() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if listed.members == "You" {
+                            ui.label(RichText::new("You're in it").color(LIME));
+                        } else {
+                            let join = egui::Button::new(RichText::new("Join").color(INK)).fill(RAISED).corner_radius(8);
+                            let join = ui.add_enabled(enabled, join.min_size([96.0, 32.0].into()));
+                            // Every row says "Join"; a screen reader needs to know which.
+                            join.widget_info(|| {
+                                let label = format!("Join {}", listed.name);
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+                            });
+                            if join.clicked() {
+                                job = Some(PartyJob::Join(listed.name.clone()));
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&listed.name).color(INK)).truncate());
+                                ui.add(egui::Label::new(RichText::new(&listed.members).color(SOFT)).truncate());
+                            });
+                        });
+                    });
+                });
+            }
+            if looked.reading {
+                ui.label(RichText::new("Working on your phone. Leave it unlocked.").color(AMBER));
+            }
             if let Some(why) = &looked.problem {
                 ui.label(RichText::new(why).color(RED));
             }
-            if refresh && let Some(serial) = serial.map(str::to_owned) {
+            if let Some(job) = job
+                && let Some(serial) = serial.map(str::to_owned)
+            {
                 looked.reading = true;
-                let (party, ctx) = (self.party.clone(), ui.ctx().clone());
-                std::thread::spawn(move || {
-                    let read = party::read(&serial);
-                    let mut looked = party.lock().unwrap_or_else(|e| e.into_inner());
-                    looked.reading = false;
-                    match read {
-                        Ok(found) => (looked.party, looked.problem) = (Some(found), None),
-                        // Old names would read as current ones.
-                        Err(why) => (looked.party, looked.problem) = (None, Some(why)),
-                    }
-                    ctx.request_repaint();
-                });
+                party_job(self.party.clone(), serial, job, ui.ctx().clone());
             }
         });
     }
