@@ -50,6 +50,8 @@ const SCREEN_WIDTH: f32 = 380.0;
 const WIDE_SCREEN_WIDTH: f32 = 760.0;
 /// The window can't be made smaller than this, unless the phone fills it.
 const SMALLEST: [f32; 2] = [520.0, 600.0];
+/// How EQcall opens: with the phone's screen beside the controls.
+const DEFAULT_SIZE: [f32; 2] = [882.0, 701.0];
 /// What the hint and the buttons under the phone's screen take.
 const UNDER_SCREEN: f32 = 84.0;
 /// How often a running EQcall looks for a newer version.
@@ -151,6 +153,8 @@ struct EqCall {
     pairing: Pairing,
     screen: Screen,
     screen_open: bool,
+    /// The screen is to open by itself, as soon as it can.
+    screen_wanted: bool,
     /// The phone being watched.
     screen_serial: Option<String>,
     control: Control,
@@ -819,11 +823,17 @@ impl EqCall {
             self.close_screen();
             widen(ctx, -self.side_width);
         } else if let Some(phone) = phone {
-            self.screen_open = true;
-            self.side_width = SCREEN_WIDTH;
-            self.show_screen(phone, ctx);
-            widen(ctx, SCREEN_WIDTH);
+            self.open_screen(ctx, phone, SCREEN_WIDTH);
         }
+        self.screen_wanted = false;
+    }
+
+    /// Shows the phone's screen beside the page, widening the window by `by`.
+    fn open_screen(&mut self, ctx: &egui::Context, phone: &adb::Phone, by: f32) {
+        self.screen_open = true;
+        self.side_width = SCREEN_WIDTH;
+        self.show_screen(phone, ctx);
+        widen(ctx, by);
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
@@ -952,6 +962,11 @@ fn arrow(painter: &egui::Painter, tip: egui::Pos2) {
 }
 
 /// Makes the window wider, or narrower when `by` is negative.
+/// How much wider a window this wide gets when the screen opens by itself.
+fn room_for_screen(width: f32) -> f32 {
+    (DEFAULT_SIZE[0] - width).clamp(0.0, SCREEN_WIDTH)
+}
+
 fn widen(ctx: &egui::Context, by: f32) {
     if let Some(window) = ctx.input(|i| i.viewport().inner_rect) {
         let size = egui::vec2((window.width() + by).max(520.0), window.height());
@@ -969,6 +984,8 @@ impl eframe::App for EqCall {
             self.voice_test = None;
             if self.screen_open {
                 self.toggle_screen(ui.ctx(), None);
+                // Back when the window is.
+                self.screen_wanted = true;
             }
         }
         // Not on the first frame: the window is shown after it's drawn.
@@ -995,6 +1012,20 @@ impl eframe::App for EqCall {
             .or(found.phones.first())
             .cloned();
         *self.target.lock().unwrap_or_else(|e| e.into_inner()) = picked.as_ref().map(|p| p.serial.clone());
+
+        // Opening EQcall shows the phone's screen, once there's a phone and a
+        // window to show it in.
+        if self.screen_wanted
+            && self.hide_in == 0
+            && (!self.tray || tray::showing())
+            && let Some(phone) = &picked
+        {
+            self.screen_wanted = false;
+            if !self.screen_open {
+                let width = ui.input(|i| i.viewport().inner_rect).map_or(DEFAULT_SIZE[0], |r| r.width());
+                self.open_screen(ui.ctx(), phone, room_for_screen(width));
+            }
+        }
 
         if FILL.swap(false, Ordering::AcqRel) {
             if self.full {
@@ -1282,7 +1313,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([580.0, 780.0])
+            .with_inner_size(DEFAULT_SIZE)
             .with_min_inner_size(SMALLEST),
         ..Default::default()
     };
@@ -1345,6 +1376,7 @@ fn main() -> eframe::Result {
                 pairing,
                 screen,
                 screen_open: false,
+                screen_wanted: true,
                 screen_serial: None,
                 control: Control::default(),
                 pen: (0, [0.0; 2]),
@@ -1374,4 +1406,17 @@ fn main() -> eframe::Result {
         }
     }
     ran
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_screen_by_itself_only_widens_a_narrow_window() {
+        assert_eq!(room_for_screen(DEFAULT_SIZE[0]), 0.0, "as EQcall opens");
+        assert_eq!(room_for_screen(1400.0), 0.0, "made wider by hand");
+        assert_eq!(room_for_screen(520.0), 362.0, "narrowed by closing to the tray");
+        assert_eq!(room_for_screen(100.0), SCREEN_WIDTH);
+    }
 }
