@@ -85,16 +85,23 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner
 }
 
-/// The tick and name, and at the right the "?" that explains them.
+/// The tick and name, and at the right a "?". Pointing at the name or the "?"
+/// explains the filter at once, without waiting for the mouse to hold still.
 fn title(ui: &mut egui::Ui, on: &mut bool, name: &str, tip: &str) -> bool {
     ui.horizontal(|ui| {
-        let changed = ui.checkbox(on, RichText::new(name).size(12.0).strong().color(INK)).changed();
+        let ticked = ui.checkbox(on, RichText::new(name).size(12.0).strong().color(INK));
+        let changed = ticked.changed();
+        if ticked.hovered() {
+            ticked.show_tooltip_text(tip);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (rect, mark) = ui.allocate_exact_size([18.0, 18.0].into(), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 9.0, RAISED);
             let font = egui::FontId::proportional(11.0);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "?", font, INK);
-            mark.on_hover_text(tip);
+            if mark.hovered() {
+                mark.show_tooltip_text(tip);
+            }
         });
         changed
     })
@@ -215,16 +222,17 @@ fn slider(
 mod tests {
     use super::*;
 
+    fn texts(shape: &egui::Shape, found: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => found.push((t.galley.job.text.clone(), t.visual_bounding_rect().center())),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, found)),
+            _ => {}
+        }
+    }
+
     /// Draws one card's title with the pointer at `pointer`, `time` seconds in,
     /// and gives back each piece of text drawn and where.
     fn draw(ctx: &egui::Context, time: f64, pointer: Option<egui::Pos2>) -> Vec<(String, egui::Pos2)> {
-        fn texts(shape: &egui::Shape, found: &mut Vec<(String, egui::Pos2)>) {
-            match shape {
-                egui::Shape::Text(t) => found.push((t.galley.job.text.clone(), t.visual_bounding_rect().center())),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, found)),
-                _ => {}
-            }
-        }
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
             time: Some(time),
@@ -249,4 +257,64 @@ mod tests {
         let shown = (2..8).any(|second| draw(&ctx, f64::from(second), None).iter().any(|(t, _)| t == "What the gate does."));
         assert!(shown);
     }
+
+    /// The whole mixer in a scrolling window, as the app has it: the header is
+    /// clicked open, then the pointer rests on each "?".
+    #[test]
+    fn every_question_mark_in_the_mixer_explains_itself() {
+        fn draw(ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(580.0, 1200.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut voice = Voice::default();
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    show(ui, &mut voice, false, None);
+                });
+            });
+            let mut found = Vec::new();
+            output.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            output.textures_delta.clear();
+            found
+        }
+        let at = |drawn: &[(String, egui::Pos2)], text: &str| drawn.iter().filter(|d| d.0 == text).map(|d| d.1).collect::<Vec<_>>();
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let header = at(&draw(&ctx, 0.0, vec![]), "Voice mixer")[0];
+        draw(&ctx, 0.1, vec![egui::Event::PointerMoved(header), click(header, true)]);
+        draw(&ctx, 0.2, vec![click(header, false)]);
+        let marks = (2..6).map(|i| at(&draw(&ctx, f64::from(i), vec![]), "?")).last().unwrap();
+        assert_eq!(marks.len(), 8);
+        let mut time = 10.0;
+        for mark in marks {
+            draw(&ctx, time, vec![egui::Event::PointerMoved(mark)]);
+            let explained = (1..6).any(|second| {
+                draw(&ctx, time + f64::from(second), vec![]).iter().any(|(t, _)| t.len() > 30 && !t.starts_with("Hear") && !t.starts_with("How"))
+            });
+            assert!(explained, "nothing by the ? at {mark}");
+            time += 10.0;
+        }
+    }
+
+    #[test]
+    fn the_name_and_the_mark_explain_at_once_even_while_the_mouse_moves() {
+        for target in ["GATE", "?"] {
+            let ctx = egui::Context::default();
+            let drawn = draw(&ctx, 0.0, None);
+            let at = drawn.iter().find(|(text, _)| text == target).expect(target).1;
+            draw(&ctx, 1.0, Some(at));
+            draw(&ctx, 1.02, Some(at + egui::vec2(2.0, 0.0)));
+            let drawn = draw(&ctx, 1.04, Some(at));
+            assert!(drawn.iter().any(|(t, _)| t == "What the gate does."), "{target}");
+        }
+    }
 }
+
