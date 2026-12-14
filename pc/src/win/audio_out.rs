@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Taken from NectarLink (https://github.com/thtbee/nectarlink, GPL-3.0-or-later).
+//! Playing a mirrored phone's sound on the PC's speakers: 16-bit PCM from
+//! the phone goes through a small jitter buffer to the default output
+//! device (WASAPI, shared mode), on a thread of its own.
+//!
+//! The buffer favors low delay: playback starts once a few packets are in,
+//! falls back to silence (and waits again) when the network stalls, and
+//! drops the oldest sound when it piles up, so the sound stays in step
+//! with the picture. When it keeps stalling, it gathers more before playing
+//! on (up to [`GROWN_MOST_MS`]), and less again once it's steady.
+
+#![allow(unsafe_code)]
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+    },
+    time::{Duration, Instant},
+};
+
+use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE},
+    Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+    },
+    System::{
+        Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Threading::{CreateEventW, WaitForSingleObject},
+    },
+};
+
+/// Sound packets waiting for the player thread, at most.
+const QUEUE: usize = 64;
+/// How much sound waits: gathered before playing (and again after a stall),
+/// the most that may pile up, and what a pile-up is cut back to. All three
+/// come from one buffer size (#321), so the cut always leaves more than the
+/// start: a burst can't leave a waiting player stuck under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sizes {
+    start_ms: u32,
+    most_ms: u32,
+    trim_to_ms: u32,
+}
+
+impl Sizes {
+    /// From the buffer setting; 40 ms gives the old 40 / 200 / 60.
+    fn for_buffer(start_ms: u32) -> Sizes {
+        let start_ms = start_ms.clamp(20, 500);
+        let trim_to_ms = start_ms + (start_ms / 2).max(20);
+        Sizes { start_ms, most_ms: trim_to_ms + 140, trim_to_ms }
+    }
+}
+/// The device's buffer.
+const DEVICE_BUFFER: Duration = Duration::from_millis(40);
+/// Two stalls this close together, in played time, double what is gathered
+/// before playing on (#624): each Wi-Fi delay longer than the buffer was a
+/// gap, again and again.
+const STALLS_WITHIN_MS: u64 = 20_000;
+/// The most stalls may grow the start to, so the delay stays bounded.
+const GROWN_MOST_MS: u32 = 300;
+/// A grown start halves (down to the setting) after this long without a stall.
+const STEADY_MS: u64 = 60_000;
+/// After the start shrinks, what piled up for the bigger one is played away
+/// a little at a time: at most one part in this many of each packet that
+/// comes in, cut where the sound is quietest, so it isn't heard as a jump.
+const CATCH_UP_SHARE: usize = 20;
+
+/// How many [`Player`]s are alive.
+static PLAYERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether NectarLink is playing a phone's sound on this PC right now. Phone as
+/// speaker asks: only then does it have to leave NectarLink's own sound out.
+pub fn playing() -> bool {
+    PLAYERS.load(Ordering::Relaxed) > 0
+}
+
+/// Counts a [`Player`] for [`playing`] while it lives.
+#[derive(Debug)]
+struct Counted;
+
+impl Counted {
+    fn new() -> Counted {
+        PLAYERS.fetch_add(1, Ordering::Relaxed);
+        Counted
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        PLAYERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Plays sound until dropped.
+#[derive(Debug)]
+pub struct Player {
+    queue: SyncSender<Vec<u8>>,
+    _counted: Counted,
+}
+
+impl Player {
+    /// Starts playing `channels` × 16-bit PCM at `rate` on the default
+    /// output device.
+    pub fn start(rate: u32, channels: u16) -> std::io::Result<Player> {
+        Self::start_on(None, rate, channels)
+    }
+
+    /// As [`Player::start`], on the output device with this endpoint ID
+    /// (from [`super::audio::output_devices`]), or the default one when
+    /// it's `None` or gone.
+    pub fn start_on(device: Option<String>, rate: u32, channels: u16) -> std::io::Result<Player> {
+        let (queue, packets) = sync_channel(QUEUE);
+        std::thread::Builder::new().name("mirror-sound".into()).spawn(move || {
+            let mut attempts = 0;
+            // The device can go away (headphones unplugged): start over on
+            // the new default, a few times in a row.
+            while attempts < 5 {
+                let began = Instant::now();
+                match play(device.as_deref(), rate, channels, &packets) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the sound stopped; trying the default device again");
+                        attempts = next_attempt(attempts, began.elapsed());
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            }
+        })?;
+        Ok(Player { queue, _counted: Counted::new() })
+    }
+
+    /// Hands over a packet without waiting (dropped if the player is far
+    /// behind: it would be too late to hear anyway).
+    pub fn push(&self, data: Vec<u8>) {
+        if let Err(TrySendError::Full(_)) = self.queue.try_send(data) {
+            tracing::debug!("a sound packet was dropped");
+        }
+    }
+}
+
+/// The count of failed tries after one that played for `played`: a device that
+/// played a good while before going away (headphones unplugged, the default
+/// output changed) starts the count over, so a long session survives more
+/// than five switches.
+fn next_attempt(attempts: u32, played: Duration) -> u32 {
+    if played >= Duration::from_secs(5) { 1 } else { attempts + 1 }
+}
+
+/// The jitter buffer, in bytes of interleaved 16-bit samples.
+#[derive(Debug)]
+struct Jitter {
+    sizes: Sizes,
+    /// The start the buffer setting asks for; stalls grow it, never shrink it.
+    setting_ms: u32,
+    bytes: VecDeque<u8>,
+    /// Bytes in one sample frame.
+    frame: usize,
+    /// Bytes in one millisecond.
+    per_ms: usize,
+    /// Gathering sound before playing.
+    waiting: bool,
+    /// Times it ran dry, and bytes dropped for piling up (for the log).
+    stalls: u32,
+    trimmed: usize,
+    /// Bytes handed to the device, sound or silence: the played time.
+    played: u64,
+    /// When it last ran dry, and since when it has been steady, in played ms.
+    last_stall_ms: Option<u64>,
+    steady_from_ms: u64,
+    /// Since the start shrank: the bytes to come back down to.
+    catch_up_to: Option<usize>,
+}
+
+impl Jitter {
+    fn new(rate: u32, channels: u16, sizes: Sizes) -> Jitter {
+        let frame = 2 * usize::from(channels);
+        Jitter {
+            sizes,
+            setting_ms: sizes.start_ms,
+            bytes: VecDeque::new(),
+            frame,
+            per_ms: frame * rate as usize / 1000,
+            waiting: true,
+            stalls: 0,
+            trimmed: 0,
+            played: 0,
+            last_stall_ms: None,
+            steady_from_ms: 0,
+            catch_up_to: None,
+        }
+    }
+
+    fn played_ms(&self) -> u64 {
+        self.played / self.per_ms.max(1) as u64
+    }
+
+    /// Ran dry: a second time soon after the last, it gathers more from now on.
+    fn stalled(&mut self) {
+        self.stalls += 1;
+        let now = self.played_ms();
+        let again = self.last_stall_ms.is_some_and(|at| now - at <= STALLS_WITHIN_MS);
+        self.last_stall_ms = Some(now);
+        self.steady_from_ms = now;
+        // Gathering again sets the delay from scratch.
+        self.catch_up_to = None;
+        if again && self.sizes.start_ms < GROWN_MOST_MS {
+            let start_ms = (self.sizes.start_ms * 2).min(GROWN_MOST_MS);
+            self.sizes = Sizes::for_buffer(start_ms);
+            tracing::info!(
+                start_ms,
+                stalls = self.stalls,
+                "the phone's sound keeps stalling, buffering more"
+            );
+        }
+    }
+
+    /// Steady for a while: back a step towards the setting.
+    fn steady(&mut self) {
+        let now = self.played_ms();
+        if self.sizes.start_ms > self.setting_ms && now - self.steady_from_ms >= STEADY_MS {
+            let start_ms = (self.sizes.start_ms / 2).max(self.setting_ms);
+            self.sizes = Sizes::for_buffer(start_ms);
+            self.steady_from_ms = now;
+            // What's queued was gathered for the bigger start; the delay
+            // only comes down if some of it goes.
+            self.catch_up_to = Some(self.per_ms * start_ms as usize);
+            tracing::info!(start_ms, "the phone's sound is steady, buffering less");
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        // Whole frames only: one odd packet would shift every sample after it.
+        let data = &data[..data.len() / self.frame * self.frame];
+        self.bytes.extend(data);
+        if self.bytes.len() > self.per_ms * self.sizes.most_ms as usize {
+            let keep = self.per_ms * self.sizes.trim_to_ms as usize;
+            // Whole frames only, or the channels swap.
+            let drop = (self.bytes.len() - keep) / self.frame * self.frame;
+            self.bytes.drain(..drop);
+            self.trimmed += drop;
+        }
+        self.catch_up(data.len());
+    }
+
+    /// After the start shrank: drops a sliver of what just came in, at its
+    /// quietest, until the queue is down to the new start.
+    fn catch_up(&mut self, pushed: usize) {
+        let Some(target) = self.catch_up_to else { return };
+        let excess = self.bytes.len().saturating_sub(target);
+        if excess < self.frame {
+            self.catch_up_to = None;
+            return;
+        }
+        let pushed = pushed.min(self.bytes.len()) / self.frame * self.frame;
+        let drop = excess.min(pushed / CATCH_UP_SHARE) / self.frame * self.frame;
+        if drop == 0 {
+            return;
+        }
+        let at = self.quietest(self.bytes.len() - pushed, drop);
+        self.bytes.drain(at..at + drop);
+        self.trimmed += drop;
+    }
+
+    /// Where, from byte `from` (a frame boundary) on, the `len` bytes (whole
+    /// frames) with the least sound start.
+    fn quietest(&self, from: usize, len: usize) -> usize {
+        let frames = (self.bytes.len() - from) / self.frame;
+        let span = len / self.frame;
+        if span == 0 || span >= frames {
+            return from;
+        }
+        let loudness: Vec<u64> = (0..frames)
+            .map(|f| {
+                let at = from + f * self.frame;
+                (0..self.frame / 2)
+                    .map(|s| {
+                        let sample = i16::from_le_bytes([self.bytes[at + 2 * s], self.bytes[at + 2 * s + 1]]);
+                        u64::from(sample.unsigned_abs())
+                    })
+                    .sum()
+            })
+            .collect();
+        let mut sum: u64 = loudness[..span].iter().sum();
+        let (mut best, mut best_sum) = (0, sum);
+        for f in span..frames {
+            sum = sum + loudness[f] - loudness[f - span];
+            if sum < best_sum {
+                best = f + 1 - span;
+                best_sum = sum;
+            }
+        }
+        from + best * self.frame
+    }
+
+    /// Fills `out` (whole frames): sound when there is some, silence when
+    /// gathering or stalled.
+    fn fill(&mut self, out: &mut [u8]) {
+        if self.waiting && self.bytes.len() >= self.per_ms * self.sizes.start_ms as usize {
+            self.waiting = false;
+        }
+        let mut n = 0;
+        if !self.waiting {
+            n = out.len().min(self.bytes.len()) / self.frame * self.frame;
+            if n > 0 {
+                let (s1, s2) = self.bytes.as_slices();
+                let first = s1.len().min(n);
+                out[..first].copy_from_slice(&s1[..first]);
+                if first < n {
+                    let second = n - first;
+                    out[first..n].copy_from_slice(&s2[..second]);
+                }
+                self.bytes.drain(..n);
+            }
+        }
+        out[n..].fill(0);
+        self.played += out.len() as u64;
+        if !self.waiting && n < out.len() {
+            // Ran dry: gather again before playing on.
+            self.waiting = true;
+            self.stalled();
+        } else if !self.waiting {
+            self.steady();
+        }
+    }
+}
+
+/// Plays until the sender is gone (`Ok`) or the device fails (`Err`).
+fn play(
+    device: Option<&str>,
+    rate: u32,
+    channels: u16,
+    packets: &Receiver<Vec<u8>>,
+) -> windows::core::Result<()> {
+    // SAFETY: balanced below; this thread is ours and uses only the MTA.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    let event = Event::new()?;
+    let result = render(device, rate, channels, packets, event.0);
+    drop(event);
+    // SAFETY: pairs with CoInitializeEx above; every COM object is gone.
+    unsafe { CoUninitialize() };
+    result
+}
+
+fn render(
+    device: Option<&str>,
+    rate: u32,
+    channels: u16,
+    packets: &Receiver<Vec<u8>>,
+    event: HANDLE,
+) -> windows::core::Result<()> {
+    let block = 2 * channels;
+    let format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: channels,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * u32::from(block),
+        nBlockAlign: block,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    // SAFETY: COM calls on live objects, in this thread's apartment; the
+    // render buffer is written only within its frame count, between
+    // GetBuffer and ReleaseBuffer.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let chosen = device.and_then(|id| devices.GetDevice(&windows::core::HSTRING::from(id)).ok());
+        let device = match chosen {
+            Some(device) => device,
+            None => devices.GetDefaultAudioEndpoint(eRender, eConsole)?,
+        };
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        // Windows converts the rate and channels to the device's own.
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            (DEVICE_BUFFER.as_nanos() / 100) as i64,
+            0,
+            &format,
+            None,
+        )?;
+        client.SetEventHandle(event)?;
+        let size = client.GetBufferSize()?;
+        let output: IAudioRenderClient = client.GetService()?;
+        let mut jitter =
+            Jitter::new(rate, channels, Sizes::for_buffer(crate::settings::phone_sound_buffer_ms()));
+        client.Start()?;
+        tracing::debug!(rate, channels, frames = size, "playing a phone's sound");
+        let result = loop {
+            // Woken when the device wants sound (or after a while regardless,
+            // to notice the end).
+            let _ = WaitForSingleObject(event, 200);
+            // Everything that came in.
+            let mut gone = false;
+            loop {
+                match packets.recv_timeout(Duration::ZERO) {
+                    Ok(data) => jitter.push(&data),
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            if gone {
+                break Ok(());
+            }
+            let free = match client.GetCurrentPadding() {
+                Ok(padding) => size - padding,
+                Err(e) => break Err(e),
+            };
+            if free == 0 {
+                continue;
+            }
+            let buffer = match output.GetBuffer(free) {
+                Ok(buffer) => buffer,
+                Err(e) => break Err(e),
+            };
+            let out = std::slice::from_raw_parts_mut(buffer, free as usize * usize::from(block));
+            jitter.fill(out);
+            if let Err(e) = output.ReleaseBuffer(free, 0) {
+                break Err(e);
+            }
+        };
+        let _ = client.Stop();
+        tracing::info!(
+            stalls = jitter.stalls,
+            dropped_ms = jitter.trimmed / jitter.per_ms.max(1),
+            start_ms = jitter.sizes.start_ms,
+            "the phone's sound stopped"
+        );
+        result
+    }
+}
+
+/// An auto-reset event, closed when dropped.
+struct Event(HANDLE);
+
+impl Event {
+    fn new() -> windows::core::Result<Event> {
+        // SAFETY: creates an unnamed event with default security.
+        unsafe { CreateEventW(None, false, false, None) }.map(Event)
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateEventW and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
