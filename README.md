@@ -17,7 +17,7 @@ Friends, your mic and music each have a level bar, a volume slider and a button 
 
 - **Run EQcall when Windows starts**, and whether it starts in the tray without the window.
 - **Keep running in the tray when closed.** Click the tray icon to bring the window back; its menu mutes, deafens and quits.
-- **Update automatically.** EQcall looks at this repository's releases when it starts and every six hours. A new version is downloaded and EQcall restarts into it by itself, waiting while a party or music is on the PC so an update never drops one. The old version is then deleted. The PC app also updates the phone app over adb.
+- **Update automatically.** EQcall looks at this repository's releases when it starts and every six hours. A new version is downloaded and EQcall restarts into it right away, so a party or music on the PC stops and has to be started again. The old version is then deleted. The PC app also updates the phone app over adb.
 
 A release is a tag such as `v0.2.0` with two files, `EQcall.exe` and `EQcall.apk`.
 

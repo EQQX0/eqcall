@@ -273,7 +273,7 @@ mod tests {
     fn a_new_version_restarts_as_soon_as_nothing_is_in_use() {
         let ready = State::Ready("v9".to_owned());
         assert_eq!(restart_for(&ready, false, None), Some("v9"));
-        assert_eq!(restart_for(&ready, true, None), None, "a party or music is on");
+        assert_eq!(restart_for(&ready, true, None), None, "a job on the phone is running");
         assert_eq!(restart_for(&State::UpToDate, false, None), None);
         // A release whose program doesn't say its own version would restart forever.
         assert_eq!(restart_for(&ready, false, Some("v9")), None);

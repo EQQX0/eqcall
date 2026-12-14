@@ -67,11 +67,35 @@ fn pen_line(buttons: u8, [x, y]: [u16; 2]) -> String {
     format!(r#"{{"id":1,"command":"report","report":[{buttons},{x_low},{x_high},{y_low},{y_high}]}}"#)
 }
 
-/// Until when the pen stays off the screen, a swipe being asked for at `now`
-/// when it was to stay off until `until`.
-pub fn pen_away(until: f64, now: f64) -> f64 {
-    const SWIPE: f64 = 0.4;
-    until.max(now) + SWIPE
+/// How long the phone takes over a swipe, about.
+const SWIPE_TIME: f64 = 0.25;
+
+/// Wheel turns on their way to the phone. One swipe for each would queue up and
+/// run on after the wheel stopped, so those made during a swipe are added up.
+#[derive(Debug, Default)]
+pub struct Wheel {
+    notches: f32,
+    /// Until when the phone is swiping. The pen stays off it that long.
+    pub busy_until: f64,
+}
+
+impl Wheel {
+    pub fn turn(&mut self, notches: f32) {
+        self.notches += notches;
+    }
+
+    /// The notches to swipe for now, if there are any and the phone is free.
+    pub fn due(&mut self, now: f64) -> Option<f32> {
+        if now < self.busy_until || !self.waiting() {
+            return None;
+        }
+        self.busy_until = now + SWIPE_TIME;
+        Some(std::mem::take(&mut self.notches))
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.notches != 0.0
+    }
 }
 
 /// The wheel, `notches` up (or down, when negative), with the mouse at `[x, y]`.
@@ -79,7 +103,7 @@ pub fn pen_away(until: f64, now: f64) -> f64 {
 /// phone says which it is, as the command runs. Lift the pen first: Android
 /// drops a swipe while one hovers.
 pub fn scroll((width, height): Size, [x, y]: [f32; 2], notches: f32) -> String {
-    let swipe = |from: (u32, u32), to: (u32, u32)| format!("input swipe {} {} {} {} 150", from.0, from.1, to.0, to.1);
+    let swipe = |from: (u32, u32), to: (u32, u32)| format!("input swipe {} {} {} {} 90", from.0, from.1, to.0, to.1);
     let at = ((x * width as f32) as u32, (y * height as f32) as u32);
     let far = (at.1 as f32 + notches * height as f32 / 5.0).max(0.0) as u32;
     let up_or_down = swipe(at, (at.0, far.min(height.saturating_sub(1))));
@@ -88,7 +112,7 @@ pub fn scroll((width, height): Size, [x, y]: [f32; 2], notches: f32) -> String {
     let (from, to) = if notches < 0.0 { (right, left) } else { (left, right) };
     let sideways = swipe((from, middle), (to, middle));
     format!(
-        "sleep 0.1; case \"$(dumpsys window | grep -m1 mCurrentFocus)\" in \
+        "sleep 0.05; case \"$(dumpsys window | grep -m1 mCurrentFocus)\" in \
          *[Ll]auncher*) cmd {sideways} ;; *) cmd {up_or_down} ;; esac"
     )
 }
@@ -207,11 +231,22 @@ mod tests {
     #[test]
     fn a_swipe_waits_for_the_pen_to_be_gone() {
         // Android drops a swipe made while a pen hovers over the screen.
-        assert!(scroll((1080, 2340), [0.5, 0.5], -1.0).starts_with("sleep 0.1; "));
-        // Each notch queues another swipe, and the pen stays off until the last.
-        let once = pen_away(0.0, 10.0);
-        assert!(once > 10.0);
-        assert_eq!(pen_away(once, 10.0) - 10.0, 2.0 * (once - 10.0));
+        assert!(scroll((1080, 2340), [0.5, 0.5], -1.0).starts_with("sleep 0.05; "));
+    }
+
+    #[test]
+    fn wheel_turns_made_during_a_swipe_go_as_one() {
+        let mut wheel = Wheel::default();
+        wheel.turn(-1.0);
+        assert_eq!(wheel.due(10.0), Some(-1.0), "the first goes at once");
+        for _ in 0..3 {
+            wheel.turn(-1.0);
+        }
+        assert_eq!(wheel.due(10.1), None, "the phone is still swiping");
+        assert!(wheel.waiting());
+        assert_eq!(wheel.due(wheel.busy_until), Some(-3.0));
+        assert!(!wheel.waiting());
+        assert_eq!(wheel.due(99.0), None);
     }
 
     #[test]
@@ -251,11 +286,11 @@ mod tests {
     #[test]
     fn the_wheel_turns_pages_on_the_home_screen_and_scrolls_elsewhere() {
         let down = scroll((1000, 2000), [0.5, 0.45], -1.0);
-        assert!(down.contains("*[Ll]auncher*) cmd input swipe 850 1000 150 1000 150 ;;"), "{down}");
-        assert!(down.contains("*) cmd input swipe 500 900 500 500 150 ;;"), "{down}");
+        assert!(down.contains("*[Ll]auncher*) cmd input swipe 850 1000 150 1000 90 ;;"), "{down}");
+        assert!(down.contains("*) cmd input swipe 500 900 500 500 90 ;;"), "{down}");
         let up = scroll((1000, 2000), [0.5, 0.45], 1.0);
-        assert!(up.contains("cmd input swipe 150 1000 850 1000 150 ;;"), "{up}");
-        assert!(up.contains("cmd input swipe 500 900 500 1300 150 ;;"), "{up}");
+        assert!(up.contains("cmd input swipe 150 1000 850 1000 90 ;;"), "{up}");
+        assert!(up.contains("cmd input swipe 500 900 500 1300 90 ;;"), "{up}");
     }
 
     #[test]

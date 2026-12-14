@@ -52,6 +52,16 @@ const SMALLEST: [f32; 2] = [520.0, 600.0];
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Quitting for real, past "keep running in the tray".
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// The phone that was turned, and the command that puts it back.
+type Turned = Arc<Mutex<Option<(String, String)>>>;
+
+fn put_back(turned: &Turned) {
+    let was = turned.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((serial, command)) = was {
+        let _ = adb::run(Some(&serial), &["shell", &command]);
+    }
+}
+
 /// Passed to the copy a restart starts, with the version it was for.
 const UPDATED: &str = "--updated";
 /// Start again once closed, on the newly installed version.
@@ -137,10 +147,9 @@ struct EqCall {
     control: Control,
     /// The pen as it was last put on the phone: its buttons and place.
     pen: (u8, [f32; 2]),
-    /// The pen stays off the screen until then, while the wheel's swipes run.
-    pen_away: f64,
+    wheel: control::Wheel,
     /// The phone that was turned, and how to put it back.
-    rotated: Option<(String, String)>,
+    rotated: Turned,
     /// How much of the window the screen takes.
     side_width: f32,
     /// The screen fills the window, with nothing else in it.
@@ -612,12 +621,14 @@ impl EqCall {
 
     /// Turns the phone the other way up, keeping how it was to put back.
     fn turn(&mut self, serial: &str, size: control::Size) {
-        if self.rotated.is_none() {
+        let mut rotated = self.rotated.lock().unwrap_or_else(|e| e.into_inner());
+        if rotated.is_none() {
             let was = "settings get system accelerometer_rotation; settings get system user_rotation";
-            self.rotated = adb::run(Some(serial), &["shell", was])
+            *rotated = adb::run(Some(serial), &["shell", was])
                 .ok()
                 .map(|was| (serial.to_owned(), control::restore(&was)));
         }
+        drop(rotated);
         self.control.send(serial, control::rotate(size));
     }
 
@@ -665,22 +676,27 @@ impl EqCall {
                 }
                 // A drag goes on past the edge of the picture until let go.
                 egui::Event::PointerMoved(pos) if self.pen.0 == control::TOUCHING => (control::TOUCHING, pos),
-                egui::Event::PointerMoved(pos) if over && rect.contains(pos) && now >= self.pen_away => {
+                egui::Event::PointerMoved(pos) if over && rect.contains(pos) && now >= self.wheel.busy_until => {
                     (control::NEAR, pos)
                 }
                 egui::Event::MouseWheel { delta, .. } if over && delta.y != 0.0 && self.pen.0 != control::TOUCHING => {
-                    if let Some(at) = latest {
-                        // Android ignores a swipe while the pen hovers.
-                        self.lift(serial);
-                        self.pen_away = control::pen_away(self.pen_away, now);
-                        self.control.send(serial, control::scroll(size, place(at), delta.y.signum()));
-                    }
+                    self.wheel.turn(delta.y.signum());
                     continue;
                 }
                 _ => continue,
             };
             self.pen = (buttons, place(at));
             self.control.pen(serial, buttons, self.pen.1, facing);
+        }
+        if let Some(at) = latest
+            && let Some(notches) = self.wheel.due(now)
+        {
+            // Android ignores a swipe while the pen hovers.
+            self.lift(serial);
+            self.control.send(serial, control::scroll(size, place(at), notches));
+        }
+        if self.wheel.waiting() {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64((self.wheel.busy_until - now).max(0.0)));
         }
         // Gone from the picture: the pen is taken away.
         if !over && self.pen.0 == control::NEAR {
@@ -700,9 +716,7 @@ impl EqCall {
     }
 
     fn restore_rotation(&mut self) {
-        if let Some((serial, command)) = self.rotated.take() {
-            let _ = adb::run(Some(&serial), &["shell", &command]);
-        }
+        put_back(&self.rotated);
     }
 
     fn show_screen(&mut self, phone: &adb::Phone, ctx: &egui::Context) {
@@ -815,7 +829,7 @@ impl EqCall {
                 State::UpToDate => ("Check for updates".to_owned(), "You have the newest version.".to_owned(), SOFT),
                 State::Available(tag) => (format!("Update to {tag}"), format!("{tag} is out."), LIME),
                 State::Installing(tag) => ("Downloading...".to_owned(), format!("Getting {tag}."), AMBER),
-                State::Ready(tag) => ("Restart EQcall".to_owned(), format!("{tag} is installed. EQcall restarts by itself once no party or music is on this PC."), LIME),
+                State::Ready(tag) => ("Restart EQcall".to_owned(), format!("{tag} is installed. EQcall is restarting by itself."), LIME),
                 State::Failed(why) => ("Try again".to_owned(), why.clone(), RED),
             };
             if !note.is_empty() {
@@ -1143,13 +1157,15 @@ fn update_by_itself(updater: Updater, settings: Arc<Mutex<Settings>>, ctx: egui:
     });
 }
 
-/// Starts the new version once one is in place, as soon as no party, music or
-/// job on the phone would be cut off. A hidden window stays hidden.
+/// Starts the new version as soon as one is in place, waiting only for a job on
+/// the phone, which would be left half done. A hidden window stays hidden.
+/// `tidy` does what closing the window would.
 fn restart_when_free(
     updater: Updater,
     links: Arc<Mutex<remote::Links>>,
     exe: Option<std::path::PathBuf>,
     in_use: impl Fn() -> bool + Send + 'static,
+    tidy: impl Fn() + Send + 'static,
 ) {
     let Some(exe) = exe else { return };
     let before = std::env::args().skip_while(|a| a != UPDATED).nth(1);
@@ -1164,6 +1180,7 @@ fn restart_when_free(
                 start.arg("--tray");
             }
             tray::remove();
+            tidy();
             links.lock().unwrap_or_else(|e| e.into_inner()).drop_all();
             tray::release();
             match start.spawn() {
@@ -1212,17 +1229,21 @@ fn main() -> eframe::Result {
             let updater = Updater::default();
             update_by_itself(updater.clone(), settings.clone(), cc.egui_ctx.clone());
             let (setup, pairing, screen) = (Setup::default(), Pairing::default(), Screen::default());
+            let rotated = Turned::default();
             let in_use = {
-                let (session, setup, pairing, screen) = (session.clone(), setup.clone(), pairing.clone(), screen.clone());
+                let (setup, pairing) = (setup.clone(), pairing.clone());
+                move || setup.state() == setup::State::Working || matches!(pairing.state(), pair::State::Waiting(_))
+            };
+            let tidy = {
+                let (session, screen, rotated) = (session.clone(), screen.clone(), rotated.clone());
                 move || {
-                    matches!(session.status(), Status::Live | Status::Connecting)
-                        || share_audio::shared().is_some()
-                        || setup.state() == setup::State::Working
-                        || matches!(pairing.state(), pair::State::Waiting(_))
-                        || screen.running()
+                    put_back(&rotated);
+                    screen.stop();
+                    session.stop();
+                    share_audio::stop();
                 }
             };
-            restart_when_free(updater.clone(), links.clone(), running, in_use);
+            restart_when_free(updater.clone(), links.clone(), running, in_use, tidy);
             watch_shortcuts(board.clone(), session.clone(), target.clone(), cc.egui_ctx.clone());
             Ok(Box::new(EqCall {
                 session,
@@ -1246,8 +1267,8 @@ fn main() -> eframe::Result {
                 screen_serial: None,
                 control: Control::default(),
                 pen: (0, [0.0; 2]),
-                pen_away: 0.0,
-                rotated: None,
+                wheel: control::Wheel::default(),
+                rotated,
                 side_width: SCREEN_WIDTH,
                 full: false,
                 full_since: 0.0,
