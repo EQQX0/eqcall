@@ -32,6 +32,7 @@ struct Inner {
     number: u64,
     link: Option<TcpStream>,
     mic: Option<String>,
+    speakers: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +54,15 @@ impl Session {
 
     pub fn set_mic(&self, id: Option<String>) {
         self.inner().mic = id;
+    }
+
+    /// Where the party plays; none is Windows' default output.
+    pub fn speakers(&self) -> Option<String> {
+        self.inner().speakers.clone()
+    }
+
+    pub fn set_speakers(&self, id: Option<String>) {
+        self.inner().speakers = id;
     }
 
     pub fn start(&self, serial: String, changed: impl Fn() + Send + 'static) {
@@ -162,8 +172,8 @@ impl Session {
         }
         changed();
 
-        let player = platform::audio_out::Player::start(CALLS_AUDIO_RATE, 1)
-            .map_err(|e| format!("Can't play on this PC: {e}"))?;
+        let mut speakers = self.speakers();
+        let mut player = play(speakers.clone())?;
         let mut mic = self.mic();
         let mut recorder = Some(record(mic.clone(), &link)?);
         loop {
@@ -174,6 +184,10 @@ impl Session {
                 player.push(party);
                 chunk.copy_within(whole..have, 0);
                 have -= whole;
+            }
+            if self.speakers() != speakers {
+                speakers = self.speakers();
+                player = play(speakers.clone())?;
             }
             if self.mic() != mic {
                 mic = self.mic();
@@ -187,6 +201,11 @@ impl Session {
             }
         }
     }
+}
+
+fn play(speakers: Option<String>) -> Result<platform::audio_out::Player, String> {
+    platform::audio_out::Player::start_on(speakers, CALLS_AUDIO_RATE, 1)
+        .map_err(|e| format!("Can't play on this PC: {e}"))
 }
 
 /// Sends the microphone, with any shared music, to the phone.

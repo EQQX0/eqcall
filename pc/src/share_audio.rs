@@ -71,6 +71,11 @@ static LEVEL: Mutex<u32> = Mutex::new(VOLUME);
 static FRIENDS: Mutex<u32> = Mutex::new(100);
 static MIC: Mutex<u32> = Mutex::new(100);
 static MUTED: Mutex<bool> = Mutex::new(false);
+static FRIENDS_MUTED: Mutex<bool> = Mutex::new(false);
+/// The loudest each source has been since its level was last read.
+static LEVELS: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+/// The quietest a level bar shows.
+const FLOOR_DB: f32 = -48.0;
 /// The most a voice can be turned up.
 const LOUDEST: u32 = 200;
 
@@ -109,15 +114,50 @@ pub fn set_muted(muted: bool) {
     *lock(&MUTED) = muted;
 }
 
+pub fn friends_muted() -> bool {
+    *lock(&FRIENDS_MUTED)
+}
+
+pub fn set_friends_muted(muted: bool) {
+    *lock(&FRIENDS_MUTED) = muted;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Source {
+    Friends,
+    Mic,
+    Music,
+}
+
+/// How full a level bar is for this sound: 0 at -48 dB and below, 1 at full scale.
+pub fn meter(pcm: &[u8]) -> f32 {
+    let peak = pcm.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s).unsigned_abs()).max();
+    let db = 20.0 * (f32::from(peak.unwrap_or(0)) / 32768.0).log10();
+    ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
+}
+
+fn note(source: Source, pcm: &[u8]) {
+    let level = meter(pcm);
+    let held = &mut lock(&LEVELS)[source as usize];
+    *held = held.max(level);
+}
+
+/// The loudest `source` has been since this was last asked.
+pub fn level(source: Source) -> f32 {
+    std::mem::take(&mut lock(&LEVELS)[source as usize])
+}
+
 /// What the other people's voices play at.
 pub fn hear(friends: &mut [u8]) {
-    scale(friends, friends_volume());
+    scale(friends, if friends_muted() { 0 } else { friends_volume() });
+    note(Source::Friends, friends);
 }
 
 /// What goes to them: the microphone at its volume (silent while muted),
 /// with the shared app's sound added.
 pub fn speak(mic: &mut [u8]) {
     scale(mic, if muted() { 0 } else { mic_volume() });
+    note(Source::Mic, mic);
     mix_into(mic);
 }
 
@@ -145,6 +185,9 @@ pub fn start(app: App) -> Result<(), String> {
     {
         *lock(&MIX) = Some(Mix::default());
         let capture = crate::platform::app_audio::Capture::start(app.id, |pcm| {
+            let mut shown = pcm.to_vec();
+            scale(&mut shown, volume());
+            note(Source::Music, &shown);
             if let Some(mix) = lock(&MIX).as_mut() {
                 mix.push(&pcm);
             }
@@ -182,5 +225,59 @@ fn mix_into(mic: &mut [u8]) {
     let volume = volume();
     if let Some(mix) = lock(&MIX).as_mut() {
         mix.add(mic, volume);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(sample: i16) -> Vec<u8> {
+        sample.to_le_bytes().repeat(160)
+    }
+
+    #[test]
+    fn meter_reads_decibels() {
+        assert_eq!(meter(&pcm(0)), 0.0);
+        assert_eq!(meter(&[]), 0.0);
+        assert!((meter(&pcm(i16::MIN)) - 1.0).abs() < 0.001);
+        // Half of full scale is -6 dB: 42 of the bar's 48 dB.
+        assert!((meter(&pcm(16384)) - 0.875).abs() < 0.001);
+        // Quieter than -48 dB shows nothing.
+        assert_eq!(meter(&pcm(100)), 0.0);
+    }
+
+    #[test]
+    fn muted_sources_read_zero() {
+        set_friends_muted(true);
+        set_muted(true);
+        let (mut friends, mut mic) = (pcm(16384), pcm(16384));
+        hear(&mut friends);
+        speak(&mut mic);
+        assert_eq!(friends, pcm(0));
+        assert_eq!(mic, pcm(0));
+        assert_eq!(level(Source::Friends), 0.0);
+        assert_eq!(level(Source::Mic), 0.0);
+
+        set_friends_muted(false);
+        set_muted(false);
+        let mut friends = pcm(16384);
+        hear(&mut friends);
+        assert!(level(Source::Friends) > 0.8);
+        assert_eq!(level(Source::Friends), 0.0, "a level is read once");
+    }
+
+    /// Needs a tone playing: `ffplay -nodisp -f lavfi -i sine=duration=30`.
+    #[test]
+    #[ignore]
+    fn a_shared_app_moves_the_music_level() {
+        let apps = apps();
+        let app = apps.iter().find(|a| a.name.to_lowercase().contains("ffplay")).expect("ffplay isn't playing");
+        start(app.clone()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let level = level(Source::Music);
+        stop();
+        println!("music level {level}");
+        assert!(level > 0.1);
     }
 }

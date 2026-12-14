@@ -18,7 +18,7 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::{core::AudioOutputDevice, session::Session, session::Status, share_audio::App};
+use crate::{core::AudioOutputDevice, session::Session, session::Status, share_audio::App, share_audio::Source};
 
 const GROUND: Color32 = Color32::from_rgb(0x0E, 0x11, 0x16);
 const PANEL: Color32 = Color32::from_rgb(0x17, 0x1B, 0x22);
@@ -29,6 +29,8 @@ const LIME: Color32 = Color32::from_rgb(0xB7, 0xF3, 0x4A);
 const CYAN: Color32 = Color32::from_rgb(0x4A, 0xD8, 0xF3);
 const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB4, 0x43);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x8F);
+/// The height of a level bar and its slider.
+const BAR: f32 = 180.0;
 
 /// What a background thread keeps looking up.
 #[derive(Default)]
@@ -36,6 +38,7 @@ struct Found {
     phones: Vec<adb::Phone>,
     problem: Option<String>,
     mics: Vec<AudioOutputDevice>,
+    speakers: Vec<AudioOutputDevice>,
     apps: Vec<App>,
 }
 
@@ -45,6 +48,8 @@ struct EqCall {
     /// The phone picked by hand, by its adb serial.
     phone: Option<String>,
     music_problem: Option<String>,
+    /// What the three level bars show now.
+    levels: [f32; 3],
 }
 
 fn look_around(found: Arc<Mutex<Found>>, ctx: egui::Context) {
@@ -55,95 +60,169 @@ fn look_around(found: Arc<Mutex<Found>>, ctx: egui::Context) {
                 Err(why) => (Vec::new(), Some(why)),
             };
             let mics = platform::audio::input_devices();
+            let speakers = platform::audio::output_devices();
             let apps = share_audio::apps();
-            *found.lock().unwrap_or_else(|e| e.into_inner()) = Found { phones, problem, mics, apps };
+            *found.lock().unwrap_or_else(|e| e.into_inner()) = Found { phones, problem, mics, speakers, apps };
             ctx.request_repaint();
             std::thread::sleep(Duration::from_secs(3));
         }
     });
 }
 
-/// One channel of the mixer: its name and a tall volume slider.
-fn channel(ui: &mut egui::Ui, name: &str, color: Color32, value: &mut u32, most: u32) -> bool {
-    let label = ui.label(RichText::new(name).size(16.0).strong().color(color));
-    ui.visuals_mut().selection.bg_fill = color;
-    let slider = egui::Slider::new(value, 0..=most).vertical().trailing_fill(true).suffix("%");
-    ui.spacing_mut().slider_width = 160.0;
+/// A live level bar, as tall as the slider beside it.
+fn bar(ui: &mut egui::Ui, name: &str, level: f32) {
+    let (rect, response) = ui.allocate_exact_size([12.0, BAR].into(), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4, RAISED);
+    let mut fill = rect;
+    fill.min.y = rect.max.y - rect.height() * level;
+    // The top 6 dB: nearly as loud as it goes.
+    ui.painter().rect_filled(fill, 4, if level > 0.875 { AMBER } else { LIME });
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, format!("{name} level"))
+    });
+}
+
+/// The level bar and volume slider of one strip. True when the volume changed.
+fn fader(ui: &mut egui::Ui, name: &str, level: f32, value: &mut u32, most: u32) -> bool {
     ui.horizontal(|ui| {
-        ui.add_space((ui.available_width() - 44.0) / 2.0);
-        ui.add(slider).labelled_by(label.id).changed()
+        ui.add_space((ui.available_width() - 72.0).max(0.0) / 2.0);
+        bar(ui, name, level);
+        ui.spacing_mut().slider_width = BAR;
+        ui.visuals_mut().selection.bg_fill = CYAN;
+        let slider = egui::Slider::new(value, 0..=most).vertical().trailing_fill(true).suffix("%");
+        let response = ui.add(slider);
+        response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*value), format!("{name} volume")));
+        response.changed()
     })
     .inner
 }
 
+/// A choice from a list, as wide as its strip. `None` is the first entry.
+fn picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    first: &str,
+    chosen: Option<&str>,
+    choices: &[(String, String)],
+) -> Option<Option<String>> {
+    let current = choices.iter().find(|(key, _)| Some(key.as_str()) == chosen).map(|(_, name)| name.as_str());
+    let shown = current.unwrap_or(first);
+    let mut picked = None;
+    let combo = egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .truncate()
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), first).clicked() {
+                picked = Some(None);
+            }
+            for (key, name) in choices {
+                if ui.selectable_label(Some(key.as_str()) == chosen, name).clicked() {
+                    picked = Some(Some(key.clone()));
+                }
+            }
+        });
+    combo.response.on_hover_text(shown);
+    picked
+}
+
+/// The button at the foot of a strip. Red while muted, and it says so.
+fn foot(ui: &mut egui::Ui, text: &str, alarm: bool, enabled: bool) -> bool {
+    let (fill, ink) = if alarm { (RED, GROUND) } else { (RAISED, INK) };
+    let button = egui::Button::new(RichText::new(text).color(ink)).fill(fill).corner_radius(8);
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 44.0], button)).inner.clicked()
+}
+
+fn strip(ui: &mut egui::Ui, name: &str, color: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(name).size(16.0).strong().color(color));
+            add(ui);
+        });
+    });
+}
+
+fn choices(devices: &[AudioOutputDevice]) -> Vec<(String, String)> {
+    devices.iter().map(|d| (d.id.clone(), d.name.clone())).collect()
+}
+
 impl EqCall {
     fn mixer(&mut self, ui: &mut egui::Ui, found: &Found) {
+        let [friends_level, mic_level, music_level] = self.levels;
         ui.columns(3, |columns| {
-            let ui = &mut columns[0];
-            ui.vertical_centered(|ui| {
+            strip(&mut columns[0], "Friends", CYAN, |ui| {
+                let speakers = self.session.speakers();
+                let list = choices(&found.speakers);
+                if let Some(id) = picker(ui, "speakers", "Default speakers", speakers.as_deref(), &list) {
+                    self.session.set_speakers(id);
+                }
+                ui.add_space(8.0);
                 let mut volume = share_audio::friends_volume();
-                if channel(ui, "Friends", CYAN, &mut volume, 200) {
+                if fader(ui, "Friends", friends_level, &mut volume, 200) {
                     share_audio::set_friends_volume(volume);
                 }
+                ui.add_space(8.0);
+                let muted = share_audio::friends_muted();
+                if foot(ui, if muted { "Muted" } else { "Mute" }, muted, true) {
+                    share_audio::set_friends_muted(!muted);
+                }
             });
 
-            let ui = &mut columns[1];
-            ui.vertical_centered(|ui| {
+            strip(&mut columns[1], "Your mic", LIME, |ui| {
+                let mic = self.session.mic();
+                let list = choices(&found.mics);
+                if let Some(id) = picker(ui, "mic", "Default mic", mic.as_deref(), &list) {
+                    self.session.set_mic(id);
+                }
+                ui.add_space(8.0);
                 let mut volume = share_audio::mic_volume();
-                if channel(ui, "My mic", LIME, &mut volume, 200) {
+                if fader(ui, "Your mic", mic_level, &mut volume, 200) {
                     share_audio::set_mic_volume(volume);
                 }
+                ui.add_space(8.0);
                 let muted = share_audio::muted();
-                let (text, fill) = if muted { ("Muted", RED) } else { ("Mute", RAISED) };
-                let text = RichText::new(text).color(if muted { GROUND } else { INK });
-                if ui.add(egui::Button::new(text).fill(fill).min_size([110.0, 44.0].into())).clicked() {
+                if foot(ui, if muted { "Muted (M)" } else { "Mute (M)" }, muted, true) {
                     share_audio::set_muted(!muted);
                 }
-                let mic = self.session.mic();
-                let name = found.mics.iter().find(|m| Some(&m.id) == mic.as_ref()).map(|m| m.name.as_str());
-                egui::ComboBox::from_id_salt("mic")
-                    .width(150.0)
-                    .truncate()
-                    .selected_text(name.unwrap_or("Default mic"))
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(mic.is_none(), "Default mic").clicked() {
-                            self.session.set_mic(None);
-                        }
-                        for m in &found.mics {
-                            if ui.selectable_label(mic.as_ref() == Some(&m.id), &m.name).clicked() {
-                                self.session.set_mic(Some(m.id.clone()));
-                            }
-                        }
-                    });
             });
 
-            let ui = &mut columns[2];
-            ui.vertical_centered(|ui| {
+            strip(&mut columns[2], "Music", AMBER, |ui| {
+                let shared = share_audio::shared();
+                let list: Vec<_> = found.apps.iter().map(|a| (a.name.clone(), a.name.clone())).collect();
+                if let Some(name) = picker(ui, "app", "Share an app", shared.as_deref(), &list) {
+                    match name.and_then(|n| found.apps.iter().find(|a| a.name == n)) {
+                        Some(app) => self.music_problem = share_audio::start(app.clone()).err(),
+                        None => self.stop_music(),
+                    }
+                }
+                ui.add_space(8.0);
                 let mut volume = share_audio::volume();
-                if channel(ui, "Music", AMBER, &mut volume, 100) {
+                if fader(ui, "Music", music_level, &mut volume, 100) {
                     share_audio::set_volume(volume);
                 }
-                let shared = share_audio::shared();
-                egui::ComboBox::from_id_salt("app")
-                    .width(150.0)
-                    .truncate()
-                    .selected_text(shared.as_deref().unwrap_or("Share an app"))
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(shared.is_none(), "Nothing").clicked() {
-                            share_audio::stop();
-                            self.music_problem = None;
-                        }
-                        for app in &found.apps {
-                            if ui.selectable_label(shared.as_ref() == Some(&app.name), &app.name).clicked() {
-                                self.music_problem = share_audio::start(app.clone()).err();
-                            }
-                        }
-                    });
+                ui.add_space(8.0);
+                if foot(ui, "Stop sharing", false, shared.is_some()) {
+                    self.stop_music();
+                }
                 if let Some(why) = &self.music_problem {
                     ui.label(RichText::new(why).color(RED));
                 }
             });
         });
+    }
+
+    fn stop_music(&mut self) {
+        share_audio::stop();
+        self.music_problem = None;
+    }
+
+    /// Takes the newest levels; a bar falls in two thirds of a second.
+    fn follow_levels(&mut self, seconds: f32) {
+        let sources = [Source::Friends, Source::Mic, Source::Music];
+        for (held, source) in self.levels.iter_mut().zip(sources) {
+            *held = share_audio::level(source).max(*held - seconds * 1.5);
+        }
     }
 }
 
@@ -152,6 +231,10 @@ impl eframe::App for EqCall {
         let found = self.found.clone();
         let found = found.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.session.status();
+        self.follow_levels(ui.input(|i| i.stable_dt).min(0.1));
+        if ui.input(|i| i.key_pressed(egui::Key::M)) {
+            share_audio::set_muted(!share_audio::muted());
+        }
         let picked = found
             .phones
             .iter()
@@ -197,7 +280,8 @@ impl eframe::App for EqCall {
                 let (label, fill, ink) = if on {
                     ("Send back to phone", RAISED, INK)
                 } else {
-                    ("Move party to PC", LIME, GROUND)
+                    let again = matches!(status, Status::Failed(_));
+                    (if again { "Try again" } else { "Move party to PC" }, LIME, GROUND)
                 };
                 let button = egui::Button::new(RichText::new(label).size(17.0).strong().color(ink))
                     .fill(fill)
@@ -218,7 +302,10 @@ impl eframe::App for EqCall {
             ui.add_space(16.0);
             self.mixer(ui, &found);
         });
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let moving = status == Status::Live
+            || share_audio::shared().is_some()
+            || self.levels.iter().any(|&l| l > 0.0);
+        ui.ctx().request_repaint_after(Duration::from_millis(if moving { 33 } else { 500 }));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -230,8 +317,8 @@ impl eframe::App for EqCall {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 620.0])
-            .with_min_inner_size([480.0, 560.0]),
+            .with_inner_size([580.0, 620.0])
+            .with_min_inner_size([520.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -246,6 +333,7 @@ fn main() -> eframe::Result {
                 found,
                 phone: None,
                 music_problem: None,
+                levels: [0.0; 3],
             }))
         }),
     )
