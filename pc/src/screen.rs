@@ -64,6 +64,21 @@ fn ffmpeg_path() -> std::path::PathBuf {
     beside.into_iter().chain(linked).find(|p| p.is_file()).unwrap_or("ffmpeg".into())
 }
 
+/// ffmpeg turning the phone's H.264 into pictures as it arrives.
+fn decoder() -> Command {
+    let fit = format!(
+        "scale={SIDE}:{SIDE}:force_original_aspect_ratio=decrease,pad={SIDE}:{SIDE}:(ow-iw)/2:(oh-ih)/2"
+    );
+    let mut ffmpeg = Command::new(ffmpeg_path());
+    ffmpeg
+        // Not "-fflags nobuffer": with it no picture ever comes out of a pipe.
+        .args(["-hide_banner", "-loglevel", "error", "-flags", "low_delay"])
+        .args(["-probesize", "32", "-analyzeduration", "0", "-f", "h264", "-i", "pipe:0"])
+        .args(["-vf", &fit, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .creation_flags(NO_WINDOW);
+    ffmpeg
+}
+
 /// Starts the phone recording and ffmpeg reading it.
 fn open(serial: &str) -> Result<(Child, Child), String> {
     let mut phone = adb::command(Some(serial))
@@ -73,14 +88,7 @@ fn open(serial: &str) -> Result<(Child, Child), String> {
         .spawn()
         .map_err(|e| format!("Can't start adb: {e}"))?;
     let video = phone.stdout.take().ok_or("adb gave no video")?;
-    let fit = format!(
-        "scale={SIDE}:{SIDE}:force_original_aspect_ratio=decrease,pad={SIDE}:{SIDE}:(ow-iw)/2:(oh-ih)/2"
-    );
-    let ffmpeg = Command::new(ffmpeg_path())
-        .args(["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"])
-        .args(["-probesize", "32", "-analyzeduration", "0", "-f", "h264", "-i", "pipe:0"])
-        .args(["-vf", &fit, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .creation_flags(NO_WINDOW)
+    let ffmpeg = decoder()
         .stdin(Stdio::from(video))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -187,6 +195,30 @@ mod tests {
             true
         });
         assert_eq!((count, pictures), (2, vec![vec![1; 6], vec![2; 6]]), "the cut-off one is dropped");
+    }
+
+    /// Needs ffmpeg: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn ffmpeg_makes_pictures_of_a_live_stream() {
+        let h264 = Command::new(ffmpeg_path())
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=540x1170:rate=30", "-t", "3"])
+            .args(["-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-f", "h264", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        let mut ffmpeg = decoder().stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut into, out) = (ffmpeg.stdin.take().unwrap(), ffmpeg.stdout.take().unwrap());
+        let writing = std::thread::spawn(move || {
+            for piece in h264.chunks(4096) {
+                std::io::Write::write_all(&mut into, piece).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        let count = read_pictures(out, SIDE * SIDE * 3, |_| true);
+        writing.join().unwrap();
+        let _ = ffmpeg.wait();
+        assert!(count > 60, "only {count} pictures of 90");
     }
 
     #[test]
