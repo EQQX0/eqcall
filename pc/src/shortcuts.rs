@@ -80,8 +80,8 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Mic => "Mute mic",
-            Action::Friends => "Deafen",
-            Action::Music => "Pause music",
+            Action::Friends => "Mute mobile",
+            Action::Music => "Mute PC",
             Action::Party => "Move party",
             Action::Fill => "Fill window",
         }
@@ -242,7 +242,7 @@ mod tests {
     fn the_shortcuts_to_start_with_are_alt_with_m_d_end_enter_and_f() {
         let names = Action::ALL.map(|a| Shortcuts::default().get(a).map(name).join(" + "));
         assert_eq!(names, ["Alt + M", "Alt + D", "Alt + End", "Alt + Enter", "Alt + F"]);
-        assert_eq!(Action::Friends.label(), "Deafen");
+        assert_eq!(Action::Friends.label(), "Mute mobile");
     }
 
     #[test]
@@ -265,7 +265,7 @@ mod tests {
         let mut shortcuts = Shortcuts::default();
         assert!(shortcuts.set(Action::Mic, 1, 0x12).is_err(), "Alt + Alt");
         let friends = shortcuts.get(Action::Friends)[1];
-        assert!(shortcuts.set(Action::Mic, 1, friends).is_err(), "taken by Friends");
+        assert!(shortcuts.set(Action::Mic, 1, friends).is_err(), "taken by Mute mobile");
         assert_eq!(shortcuts, Shortcuts::default());
     }
 

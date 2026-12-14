@@ -92,7 +92,7 @@ fn menu(window: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open EQcall"));
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Mute or unmute mic"));
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Deafen or undeafen"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Mute or unmute mobile"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit"));
         let mut at = POINT::default();

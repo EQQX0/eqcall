@@ -76,9 +76,9 @@ public class Main extends Activity {
         card.addView(party, gap(16));
         page.addView(card, gap(16));
 
-        friends = strip(page, R.drawable.friends, "Friends", LIME, "friends");
+        friends = strip(page, R.drawable.friends, "Mobile", LIME, "friends");
         mic = strip(page, R.drawable.mic, "Your mic", CYAN, "mic");
-        music = strip(page, R.drawable.music, "Music", AMBER, "music");
+        music = strip(page, R.drawable.music, "PC", AMBER, "music");
         keep = button(v -> askToStay());
         paint(keep, "Keep running in the background", RAISED, INK, true);
         page.addView(keep, gap(12));
@@ -140,9 +140,9 @@ public class Main extends Activity {
         say("Not connected to your PC", SOFT, "Open EQcall on the PC, with this phone plugged in.");
         move(false);
         paint(party, "Move party to PC", RAISED, SOFT, false);
-        paint(friends, "Deafen", RAISED, SOFT, false);
+        paint(friends, "Mute", RAISED, SOFT, false);
         paint(mic, "Mute", RAISED, SOFT, false);
-        paint(music, "Pause", RAISED, SOFT, false);
+        paint(music, "Mute", RAISED, SOFT, false);
     }
 
     /** One line from the PC: party, mic muted, deafened, music (2 is paused), why it failed. */
@@ -164,13 +164,12 @@ public class Main extends Activity {
             paint(party, state.equals("failed") ? "Try again" : "Move party to PC", LIME, GROUND, true);
         }
         muting(mic, parts[1].equals("1"));
-        boolean deaf = parts[2].equals("1");
-        paint(friends, deaf ? "Deafened" : "Deafen", deaf ? RED : RAISED, deaf ? GROUND : INK, true);
+        muting(friends, parts[2].equals("1"));
         if (parts[3].equals("2")) {
-            paint(music, "Resume", RED, GROUND, true);
+            paint(music, "Muted", RED, GROUND, true);
         } else {
             boolean sharing = parts[3].equals("1");
-            paint(music, "Pause", RAISED, sharing ? INK : SOFT, sharing);
+            paint(music, "Mute", RAISED, sharing ? INK : SOFT, sharing);
         }
     }
 

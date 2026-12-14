@@ -48,6 +48,8 @@ const SCREEN_WIDTH: f32 = 380.0;
 const WIDE_SCREEN_WIDTH: f32 = 760.0;
 /// The window can't be made smaller than this, unless the phone fills it.
 const SMALLEST: [f32; 2] = [520.0, 600.0];
+/// What the hint and the buttons under the phone's screen take.
+const UNDER_SCREEN: f32 = 84.0;
 /// How often a running EQcall looks for a newer version.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Quitting for real, past "keep running in the tray".
@@ -148,6 +150,8 @@ struct EqCall {
     /// The pen as it was last put on the phone: its buttons and place.
     pen: (u8, [f32; 2]),
     wheel: control::Wheel,
+    /// The top and bottom of the cards beside the screen, as last drawn.
+    cards: (f32, f32),
     /// The phone that was turned, and how to put it back.
     rotated: Turned,
     /// How much of the window the screen takes.
@@ -350,7 +354,7 @@ impl EqCall {
         let [friends_level, mic_level, music_level] = self.levels;
         let icons = [&self.pictures.friends, &self.pictures.mic, &self.pictures.music].map(Clone::clone);
         ui.columns(3, |columns| {
-            strip(&mut columns[0], &icons[0], "Friends", LIME, |ui| {
+            strip(&mut columns[0], &icons[0], "Mobile", LIME, |ui| {
                 let speakers = self.session.speakers();
                 let list = choices(&found.speakers);
                 if let Some(id) = picker(ui, "speakers", "Default speakers", speakers.as_deref(), &list) {
@@ -358,12 +362,12 @@ impl EqCall {
                 }
                 ui.add_space(8.0);
                 let mut volume = share_audio::friends_volume();
-                if fader(ui, "Friends", friends_level, &mut volume, 200) {
+                if fader(ui, "Mobile", friends_level, &mut volume, share_audio::LOUDEST) {
                     share_audio::set_friends_volume(volume);
                 }
                 ui.add_space(8.0);
                 let deafened = share_audio::deafened();
-                if foot(ui, if deafened { "Deafened" } else { "Deafen" }, deafened, true) {
+                if foot(ui, if deafened { "Muted" } else { "Mute" }, deafened, true) {
                     share_audio::set_deafened(!deafened);
                 }
             });
@@ -376,7 +380,7 @@ impl EqCall {
                 }
                 ui.add_space(8.0);
                 let mut volume = share_audio::mic_volume();
-                if fader(ui, "Your mic", mic_level, &mut volume, 200) {
+                if fader(ui, "Your mic", mic_level, &mut volume, share_audio::LOUDEST) {
                     share_audio::set_mic_volume(volume);
                 }
                 ui.add_space(8.0);
@@ -386,7 +390,7 @@ impl EqCall {
                 }
             });
 
-            strip(&mut columns[2], &icons[2], "Music", AMBER, |ui| {
+            strip(&mut columns[2], &icons[2], "PC", AMBER, |ui| {
                 let shared = share_audio::shared();
                 let list: Vec<_> = found.apps.iter().map(|a| (a.name.clone(), a.name.clone())).collect();
                 if let Some(name) = picker(ui, "app", "Share an app", shared.as_deref(), &list) {
@@ -397,12 +401,12 @@ impl EqCall {
                 }
                 ui.add_space(8.0);
                 let mut volume = share_audio::volume();
-                if fader(ui, "Music", music_level, &mut volume, share_audio::MUSIC_LOUDEST) {
+                if fader(ui, "PC", music_level, &mut volume, share_audio::LOUDEST) {
                     share_audio::set_volume(volume);
                 }
                 ui.add_space(8.0);
                 let paused = share_audio::paused();
-                if foot(ui, if paused { "Resume" } else { "Pause" }, paused, shared.is_some()) {
+                if foot(ui, if paused { "Muted" } else { "Mute" }, paused, shared.is_some()) {
                     share_audio::set_paused(!paused);
                 }
                 if let Some(why) = &self.music_problem {
@@ -513,26 +517,30 @@ impl EqCall {
             widen(ui.ctx(), wanted - self.side_width);
             self.side_width = wanted;
         }
-        // Filling the window is the picture alone; otherwise room is kept under
-        // it for the hint and the buttons.
-        let room = if self.full {
-            ui.available_size()
-        } else {
-            egui::vec2(ui.available_width() - 10.0, (ui.available_height() - 80.0).max(200.0))
-        };
+        // Filling the window is the picture alone. Otherwise its top lines up
+        // with the first card on the left, and the buttons under it with the
+        // bottom of the last one, or lower for a phone held upright.
         let shape = texture.size_vec2();
-        let shown = shape * (room.x / shape.x).min(room.y / shape.y);
+        let column = ui.max_rect();
+        let (cards_top, cards_bottom) = self.cards;
+        let top = cards_top.max(ui.cursor().top());
+        let (shown, bottom) = if self.full {
+            let room = ui.available_size();
+            (shape * (room.x / shape.x).min(room.y / shape.y), column.bottom())
+        } else {
+            // Two pixels each side are left for the edge round the picture.
+            let width = column.width() - 4.0;
+            let full_width = top + 4.0 + shape.y * width / shape.x + UNDER_SCREEN;
+            let bottom = full_width.max(cards_bottom).min(column.bottom());
+            let height = (bottom - UNDER_SCREEN - top - 4.0).max(100.0);
+            (shape * (width / shape.x).min(height / shape.y), bottom)
+        };
         let image = egui::Image::new(egui::load::SizedTexture::new(&texture, shown)).sense(egui::Sense::click_and_drag());
         let response = if self.full {
             ui.centered_and_justified(|ui| ui.add(image)).inner
         } else {
-            ui.vertical_centered(|ui| {
-                ui.add_space(5.0);
-                let picture = ui.add(image);
-                ui.add_space(5.0);
-                picture
-            })
-            .inner
+            let at = egui::pos2(column.center().x - shown.x / 2.0, top + 2.0);
+            ui.put(egui::Rect::from_min_size(at, shown), image)
         };
         // A coloured edge, heavier while the mouse is on the phone.
         let edge = egui::Stroke::new(if response.contains_pointer() { 4.0 } else { 2.0 }, LIME);
@@ -561,23 +569,26 @@ impl EqCall {
             }
             return;
         }
-        ui.vertical_centered(|ui| ui.label(RichText::new("Your mouse works on the picture. Right-click is Back.").color(SOFT)));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 5.0;
-            let button = |name| egui::Button::new(RichText::new(name).color(INK)).fill(RAISED).corner_radius(8);
-            for (name, key) in [("Back", 4), ("Home", 3), ("Recents", 187)] {
-                if ui.add_sized([width, 32.0], button(name)).clicked() {
-                    self.control.send(serial, format!("input keyevent {key}"));
+        let buttons = egui::Rect::from_min_max(egui::pos2(column.left(), bottom - 32.0), egui::pos2(column.right(), bottom));
+        let hint = buttons.translate(egui::vec2(0.0, -40.0));
+        ui.put(hint, egui::Label::new(RichText::new("Your mouse works on the picture. Right-click is Back.").color(SOFT)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(buttons), |ui| {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 5.0;
+                let button = |name| egui::Button::new(RichText::new(name).color(INK)).fill(RAISED).corner_radius(8);
+                for (name, key) in [("Back", 4), ("Home", 3), ("Recents", 187)] {
+                    if ui.add_sized([width, 32.0], button(name)).clicked() {
+                        self.control.send(serial, format!("input keyevent {key}"));
+                    }
                 }
-            }
-            if ui.add_sized([width, 32.0], button("Rotate")).clicked() {
-                self.turn(serial, size);
-            }
-            let keys = format!("Shortcut: {}", self.fill_keys());
-            if ui.add_sized([width, 32.0], button("Fill window")).on_hover_text(keys).clicked() {
-                self.fill_window(ui.ctx(), serial, size);
-            }
+                if ui.add_sized([width, 32.0], button("Rotate")).clicked() {
+                    self.turn(serial, size);
+                }
+                let keys = format!("Shortcut: {}", self.fill_keys());
+                if ui.add_sized([width, 32.0], button("Fill window")).on_hover_text(keys).clicked() {
+                    self.fill_window(ui.ctx(), serial, size);
+                }
+            });
         });
     }
 
@@ -1003,7 +1014,7 @@ impl eframe::App for EqCall {
                 Status::Live => ("The party is on this PC.".to_owned(), LIME),
                 Status::Failed(why) => (why.clone(), RED),
             };
-            egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(16).show(ui, |ui| {
+            let card = egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(16).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if status == Status::Live {
@@ -1040,6 +1051,7 @@ impl eframe::App for EqCall {
             });
             ui.add_space(12.0);
             self.mixer(ui, &found);
+            self.cards = (card.response.rect.top(), ui.min_rect().bottom());
             });
             });
             if side {
@@ -1268,6 +1280,7 @@ fn main() -> eframe::Result {
                 control: Control::default(),
                 pen: (0, [0.0; 2]),
                 wheel: control::Wheel::default(),
+                cards: (0.0, 0.0),
                 rotated,
                 side_width: SCREEN_WIDTH,
                 full: false,

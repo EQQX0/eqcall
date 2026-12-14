@@ -16,8 +16,8 @@ const PREBUFFER: usize = 640;
 const MOST: usize = 3200;
 /// The volume sharing starts at, in percent: under the voice.
 const VOLUME: u32 = 30;
-/// The most the music can be turned up: some apps play very quietly.
-pub const MUSIC_LOUDEST: u32 = 1000;
+/// The most any volume can be turned up: some apps and mics are very quiet.
+pub const LOUDEST: u32 = 1000;
 
 /// The shared app's sound on its way into the microphone's (16-bit mono PCM).
 #[derive(Debug, Default)]
@@ -45,7 +45,7 @@ impl Mix {
                 return;
             };
             let mixed =
-                i32::from(i16::from_le_bytes(*sample)) + i32::from(app) * volume.min(MUSIC_LOUDEST) as i32 / 100;
+                i32::from(i16::from_le_bytes(*sample)) + i32::from(app) * volume.min(LOUDEST) as i32 / 100;
             *sample = (mixed.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
         }
     }
@@ -76,14 +76,10 @@ static FRIENDS: Mutex<u32> = Mutex::new(100);
 static MIC: Mutex<u32> = Mutex::new(100);
 static MUTED: Mutex<bool> = Mutex::new(false);
 static DEAFENED: Mutex<bool> = Mutex::new(false);
-/// Whether the microphone was muted by hand, to go back to after deafen.
-static MUTED_BY_HAND: Mutex<bool> = Mutex::new(false);
 /// The loudest each source has been since its level was last read.
 static LEVELS: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 /// The quietest a level bar shows.
 const FLOOR_DB: f32 = -48.0;
-/// The most a voice can be turned up.
-const LOUDEST: u32 = 200;
 
 /// Makes 16-bit PCM louder or quieter, without wrapping.
 fn scale(pcm: &mut [u8], percent: u32) {
@@ -118,19 +114,15 @@ pub fn muted() -> bool {
 
 pub fn set_muted(muted: bool) {
     *lock(&MUTED) = muted;
-    *lock(&MUTED_BY_HAND) = muted;
 }
 
 pub fn deafened() -> bool {
     *lock(&DEAFENED)
 }
 
-/// Friends off and the microphone with them; undone, the microphone is as
-/// it was left.
+/// Friends off; the microphone stays as it is.
 pub fn set_deafened(deafened: bool) {
     *lock(&DEAFENED) = deafened;
-    let by_hand = *lock(&MUTED_BY_HAND);
-    *lock(&MUTED) = deafened || by_hand;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -250,7 +242,7 @@ pub fn volume() -> u32 {
 }
 
 pub fn set_volume(percent: u32) {
-    *lock(&LEVEL) = percent.min(MUSIC_LOUDEST);
+    *lock(&LEVEL) = percent.min(LOUDEST);
 }
 
 /// Adds the shared app's sound to a piece of the microphone's, if one is shared.
@@ -307,26 +299,38 @@ mod tests {
     }
 
     #[test]
+    fn every_volume_goes_to_a_thousand_percent() {
+        let _turn = lock(&MIXER);
+        let was = [friends_volume(), mic_volume(), volume()];
+        set_friends_volume(1500);
+        set_mic_volume(1500);
+        set_volume(1500);
+        assert_eq!([friends_volume(), mic_volume(), volume()], [1000; 3]);
+        set_friends_volume(was[0]);
+        set_mic_volume(was[1]);
+        set_volume(was[2]);
+    }
+
+    #[test]
     fn muted_sources_read_zero() {
         let _turn = lock(&MIXER);
-        // Deafened, the microphone goes quiet too.
+        // Muting the phone's side leaves the microphone alone.
         set_deafened(true);
-        assert!(muted());
+        assert!(!muted());
         let (mut friends, mut mic) = (pcm(16384), pcm(16384));
         hear(&mut friends);
         speak(&mut mic);
         assert_eq!(friends, pcm(0));
-        assert_eq!(mic, pcm(0));
+        assert_ne!(mic, pcm(0), "you're still heard");
         assert_eq!(level(Source::Friends), 0.0);
-        assert_eq!(level(Source::Mic), 0.0);
+        assert!(level(Source::Mic) > 0.0);
+        set_deafened(false);
 
-        set_deafened(false);
-        assert!(!muted(), "the mic is back as it was");
-        // A mic muted by hand stays muted through it.
         set_muted(true);
-        set_deafened(true);
-        set_deafened(false);
-        assert!(muted() && !deafened());
+        let mut mic = pcm(16384);
+        speak(&mut mic);
+        assert_eq!(mic, pcm(0));
+        assert_eq!(level(Source::Mic), 0.0);
         set_muted(false);
         let mut friends = pcm(16384);
         hear(&mut friends);
