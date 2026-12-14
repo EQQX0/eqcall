@@ -7,7 +7,12 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{LazyLock, Mutex},
+};
+
+use crate::voice::{Chain, Voice};
 
 /// Sound held back before mixing starts, so uneven arrival doesn't leave gaps
 /// (40 ms at 16 kHz).
@@ -15,7 +20,7 @@ const PREBUFFER: usize = 640;
 /// The most held: older sound is dropped, so it never lags far behind (200 ms).
 const MOST: usize = 3200;
 /// The volume sharing starts at, in percent: under the voice.
-const VOLUME: u32 = 30;
+pub const VOLUME: u32 = 30;
 /// The most any volume can be turned up: some apps and mics are very quiet.
 pub const LOUDEST: u32 = 1000;
 
@@ -76,6 +81,8 @@ static FRIENDS: Mutex<u32> = Mutex::new(100);
 static MIC: Mutex<u32> = Mutex::new(100);
 static MUTED: Mutex<bool> = Mutex::new(false);
 static DEAFENED: Mutex<bool> = Mutex::new(false);
+/// The voice mixer on the microphone.
+static VOICE: LazyLock<Mutex<Chain>> = LazyLock::new(Mutex::default);
 /// The loudest each source has been since its level was last read.
 static LEVELS: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 /// The quietest a level bar shows.
@@ -106,6 +113,17 @@ pub fn mic_volume() -> u32 {
 
 pub fn set_mic_volume(percent: u32) {
     *lock(&MIC) = percent.min(LOUDEST);
+}
+
+/// The three volume sliders: Mobile, your mic and PC.
+pub fn volumes() -> [u32; 3] {
+    [friends_volume(), mic_volume(), volume()]
+}
+
+pub fn set_volumes([friends, mic, pc]: [u32; 3]) {
+    set_friends_volume(friends);
+    set_mic_volume(mic);
+    set_volume(pc);
 }
 
 pub fn muted() -> bool {
@@ -139,9 +157,18 @@ pub fn meter(pcm: &[u8]) -> f32 {
     ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
 
-/// Whether a level is within 1 dB of full scale, where sound starts to distort.
-pub fn too_loud(level: f32) -> bool {
-    level > 1.0 + 1.0 / FLOOR_DB
+/// Where a level bar turns yellow and then red: -20 and -9 dB, as in OBS.
+const YELLOW_FROM: f32 = 1.0 - 20.0 / -FLOOR_DB;
+const RED_FROM: f32 = 1.0 - 9.0 / -FLOOR_DB;
+
+/// The green, yellow and red parts of a bar filled to `level`: each from and
+/// to, empty when `to` isn't past `from`.
+pub fn bar_parts(level: f32) -> [(f32, f32); 3] {
+    [(0.0, level.min(YELLOW_FROM)), (YELLOW_FROM, level.min(RED_FROM)), (RED_FROM, level)]
+}
+
+pub fn set_voice(voice: Voice) {
+    lock(&VOICE).voice = voice;
 }
 
 fn note(source: Source, pcm: &[u8]) {
@@ -161,9 +188,10 @@ pub fn hear(friends: &mut [u8]) {
     note(Source::Friends, friends);
 }
 
-/// What goes to them: the microphone at its volume (silent while muted),
-/// with the shared app's sound added.
+/// What goes to them: the microphone through the voice mixer, at its volume
+/// (silent while muted), with the shared app's sound added.
 pub fn speak(mic: &mut [u8]) {
+    lock(&VOICE).process(mic);
     scale(mic, if muted() { 0 } else { mic_volume() });
     note(Source::Mic, mic);
     mix_into(mic);
@@ -259,6 +287,7 @@ fn mix_into(mic: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::Knob;
 
     /// Held by tests that change the mixer every test shares.
     static MIXER: Mutex<()> = Mutex::new(());
@@ -279,10 +308,21 @@ mod tests {
     }
 
     #[test]
-    fn only_sound_about_to_distort_is_too_loud() {
-        // Normal speech peaks, 3 dB under full scale.
-        assert!(!too_loud(meter(&pcm(23_197))));
-        assert!(too_loud(meter(&pcm(i16::MAX))));
+    fn a_level_bar_is_green_then_yellow_then_red() {
+        let filled = |sample| bar_parts(meter(&pcm(sample))).map(|(from, to)| to > from);
+        assert_eq!(filled(1_000), [true, false, false], "-30 dB");
+        assert_eq!(filled(6_000), [true, true, false], "-15 dB");
+        assert_eq!(filled(23_197), [true, true, true], "-3 dB");
+    }
+
+    #[test]
+    fn the_voice_mixer_works_on_what_goes_to_the_party() {
+        let _turn = lock(&MIXER);
+        set_voice(Voice { gate: Knob { on: true, value: -26 }, ..Voice::default() });
+        let mut mic = pcm(300);
+        speak(&mut mic);
+        set_voice(Voice::default());
+        assert_eq!(mic, pcm(0), "under the gate");
     }
 
     #[test]

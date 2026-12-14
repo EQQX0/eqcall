@@ -17,6 +17,8 @@ mod setup;
 mod share_audio;
 mod shortcuts;
 mod update;
+mod voice;
+mod voice_ui;
 
 use std::{
     collections::HashSet,
@@ -269,9 +271,14 @@ fn act(action: Action, session: &Session, serial: Option<String>, ctx: &egui::Co
 fn bar(ui: &mut egui::Ui, name: &str, level: f32) {
     let (rect, response) = ui.allocate_exact_size([12.0, BAR].into(), egui::Sense::hover());
     ui.painter().rect_filled(rect, 4, RAISED);
-    let mut fill = rect;
-    fill.min.y = rect.max.y - rect.height() * level;
-    ui.painter().rect_filled(fill, 4, if share_audio::too_loud(level) { AMBER } else { LIME });
+    for ((from, to), color) in share_audio::bar_parts(level).into_iter().zip([LIME, AMBER, RED]) {
+        if to > from {
+            let mut part = rect;
+            part.max.y = rect.max.y - rect.height() * from;
+            part.min.y = rect.max.y - rect.height() * to;
+            ui.painter().rect_filled(part, 2, color);
+        }
+    }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, format!("{name} level"))
     });
@@ -350,6 +357,32 @@ fn choices(devices: &[AudioOutputDevice]) -> Vec<(String, String)> {
 }
 
 impl EqCall {
+    /// Saves the volume sliders once they're let go.
+    fn keep_volumes(&mut self, ui: &egui::Ui) {
+        let volumes = share_audio::volumes();
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if settings.volumes != volumes && !ui.input(|i| i.pointer.any_down()) {
+            settings.volumes = volumes;
+            self.settings_problem = settings.save().err();
+        }
+    }
+
+    /// The filters on your voice.
+    fn voice_mixer(&mut self, ui: &mut egui::Ui) {
+        let mut settings = *self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut voice = settings.voice;
+        let done = voice_ui::show(ui, &mut voice);
+        if voice != settings.voice || done {
+            settings.voice = voice;
+            share_audio::set_voice(voice);
+            *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+            // Saved once a slider is let go, not all the way along.
+            if done {
+                self.settings_problem = settings.save().err();
+            }
+        }
+    }
+
     fn mixer(&mut self, ui: &mut egui::Ui, found: &Found) {
         let [friends_level, mic_level, music_level] = self.levels;
         let icons = [&self.pictures.friends, &self.pictures.mic, &self.pictures.music].map(Clone::clone);
@@ -1051,7 +1084,10 @@ impl eframe::App for EqCall {
             });
             ui.add_space(12.0);
             self.mixer(ui, &found);
+            self.keep_volumes(ui);
             self.cards = (card.response.rect.top(), ui.min_rect().bottom());
+            ui.add_space(12.0);
+            self.voice_mixer(ui);
             });
             });
             if side {
@@ -1238,6 +1274,9 @@ fn main() -> eframe::Result {
             shortcuts::lock(&board).shortcuts = shortcuts::Shortcuts::load();
             let tray = start_tray(session.clone(), target.clone(), cc.egui_ctx.clone());
             let settings = Arc::new(Mutex::new(Settings::load()));
+            let saved = *settings.lock().unwrap_or_else(|e| e.into_inner());
+            share_audio::set_voice(saved.voice);
+            share_audio::set_volumes(saved.volumes);
             let updater = Updater::default();
             update_by_itself(updater.clone(), settings.clone(), cc.egui_ctx.clone());
             let (setup, pairing, screen) = (Setup::default(), Pairing::default(), Screen::default());
