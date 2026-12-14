@@ -39,6 +39,11 @@ fn parse(screen: &str) -> Option<Party> {
         let (id, text) = (attr(&node, "resource-id"), attr(&node, "text"));
         if let Some(player) = id.strip_prefix("party-room-list-item-") {
             players.push(Player { name: player.to_owned(), owner: false });
+        } else if id == "title" {
+            // The id says "null" for a player PS App won't name.
+            if let Some(player) = players.last_mut().filter(|p| p.name == "null") {
+                player.name = text;
+            }
         } else if id == "tag-label-text" && text == "Owner" {
             if let Some(player) = players.last_mut() {
                 player.owner = true;
@@ -113,6 +118,17 @@ fn cards(screen: &str) -> Vec<(Listed, Bounds)> {
 /// Where the first node `wanted` picks is.
 fn find(screen: &str, wanted: impl Fn(&str) -> bool) -> Option<Bounds> {
     nodes(screen).find(|node| wanted(node)).and_then(|node| bounds(&node))
+}
+
+/// Whether Android's sound is in its everyday mode. A party holds it in a call
+/// mode from joining until leaving.
+fn no_call(mode: &str) -> bool {
+    mode.contains("= MODE_NORMAL")
+}
+
+/// Whether the phone is out of every party. Nothing shows on the phone.
+pub fn left(serial: &str) -> bool {
+    adb::run(Some(serial), &["shell", "dumpsys audio | grep -m1 'Actual mode'"]).is_ok_and(|mode| no_call(&mode))
 }
 
 const UNLOCK: &str = "Unlock your phone and open PS App, then try again.";
@@ -471,6 +487,19 @@ mod tests {
     fn leaves_a_partys_preview_to_get_to_the_list() {
         let mut phone = Fake::new("preview");
         assert_eq!(list_with(|args| phone.run(args)).map(|l| l.len()), Ok(2));
+    }
+
+    #[test]
+    fn a_player_ps_app_wont_name_shows_as_it_does_there() {
+        let screen = r#"<node resource-id="party-room" /><node text="Test" resource-id="user-strand-description" /><node text="In party (1/16)" resource-id="section-header-title" /><node resource-id="party-room-list-item-null" /><node text="Anonymous Player" resource-id="title" />"#;
+        assert_eq!(parse(screen).unwrap().players[0].name, "Anonymous Player");
+    }
+
+    #[test]
+    fn android_says_when_no_call_is_on() {
+        assert!(no_call("- Actual mode = MODE_NORMAL\n"));
+        assert!(!no_call("- Actual mode = MODE_IN_COMMUNICATION\n"));
+        assert!(!no_call(""), "a phone that says nothing hasn't left");
     }
 
     #[test]

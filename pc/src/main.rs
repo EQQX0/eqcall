@@ -138,6 +138,8 @@ struct EqCall {
 #[derive(Default)]
 struct Looked {
     party: Option<party::Party>,
+    /// The phone `party` was read from.
+    serial: Option<String>,
     /// The parties PS App listed at the last Find parties.
     parties: Option<Vec<party::Listed>>,
     problem: Option<String>,
@@ -152,10 +154,34 @@ enum PartyJob {
     Join(String),
 }
 
+/// Clears the card once the phone has left the party it shows, so old names
+/// don't stay up.
+fn forget_left_parties(looked: Arc<Mutex<Looked>>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        // Seen out of a call twice running, as one look can land mid-change.
+        let mut out = 0;
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let serial = {
+                let looked = looked.lock().unwrap_or_else(|e| e.into_inner());
+                looked.serial.clone().filter(|_| looked.party.is_some() && !looked.reading)
+            };
+            out = if serial.is_some_and(|serial| party::left(&serial)) { out + 1 } else { 0 };
+            if out == 2 {
+                let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
+                // The list says which one you're in, so it's out of date too.
+                (looked.party, looked.parties, out) = (None, None, 0);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
 /// Does `job` on the phone, on its own thread.
 fn party_job(looked: Arc<Mutex<Looked>>, serial: String, job: PartyJob, ctx: egui::Context) {
     std::thread::spawn(move || {
         let lock = || looked.lock().unwrap_or_else(|e| e.into_inner());
+        lock().serial = Some(serial.clone());
         match job {
             PartyJob::Read => match party::read(&serial) {
                 Ok(found) => (lock().party, lock().problem) = (Some(found), None),
@@ -1035,6 +1061,7 @@ fn main() -> eframe::Result {
                 }
             };
             restart_when_free(updater.clone(), links.clone(), running, in_use);
+            forget_left_parties(party.clone(), cc.egui_ctx.clone());
             watch_shortcuts(board.clone(), session.clone(), target.clone(), cc.egui_ctx.clone());
             Ok(Box::new(EqCall {
                 session,
