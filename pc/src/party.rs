@@ -27,8 +27,12 @@ fn attr(node: &str, key: &str) -> String {
         .fold(value.to_owned(), |text, (from, to)| text.replace(from, to))
 }
 
-/// The party on PS App's party screen, if that's what `screen` is.
+/// The party you're in, if `screen` is its party screen. A party you're only
+/// looking at shows its name and count too, on a different screen.
 fn parse(screen: &str) -> Option<Party> {
+    if !screen.contains("resource-id=\"party-room\"") {
+        return None;
+    }
     let (mut name, mut count, mut players) = (None, None, Vec::<Player>::new());
     for chunk in screen.split("<node ").skip(1) {
         let node = format!(" {chunk}");
@@ -124,10 +128,28 @@ impl<F: FnMut(&[&str]) -> Result<String, String>> App<F> {
         (self.0)(&["shell", command])
     }
 
-    /// What's on the screen, after giving it a moment to settle.
+    /// What's on the screen, after giving it a moment to settle. A screen
+    /// that's still moving can't be read, so it gets a few goes.
     fn look(&mut self) -> Result<String, String> {
-        let screen = (self.0)(&["exec-out", "sleep 1; uiautomator dump /dev/tty"]);
-        screen.ok().filter(|s| s.contains("<node ")).ok_or_else(|| UNLOCK.to_owned())
+        for _ in 0..3 {
+            let screen = (self.0)(&["exec-out", "sleep 1; uiautomator dump /dev/tty"]);
+            if let Some(screen) = screen.ok().filter(|s| s.contains("<node ")) {
+                return Ok(screen);
+            }
+        }
+        Err(UNLOCK.to_owned())
+    }
+
+    /// Reads the screen until it's `ready`, or gives back the last one read.
+    fn wait_for(&mut self, ready: impl Fn(&str) -> bool) -> Result<String, String> {
+        let mut screen = self.look()?;
+        for _ in 0..7 {
+            if ready(&screen) {
+                break;
+            }
+            screen = self.look()?;
+        }
+        Ok(screen)
     }
 
     fn tap(&mut self, [left, top, right, bottom]: Bounds) -> Result<(), String> {
@@ -155,7 +177,7 @@ impl<F: FnMut(&[&str]) -> Result<String, String>> App<F> {
     fn to_list(&mut self) -> Result<(String, Option<String>), String> {
         let mut screen = self.look()?;
         let open = parse(&screen).map(|party| party.name);
-        if open.is_some() {
+        if screen.contains("resource-id=\"party-room\"") || screen.contains("resource-id=\"party-screen\"") {
             self.shell("input keyevent KEYCODE_BACK")?;
             screen = self.look()?;
         }
@@ -231,25 +253,36 @@ fn list_with(adb: impl FnMut(&[&str]) -> Result<String, String>) -> Result<Vec<L
 /// anything it asks can be answered on the phone.
 fn join_with(name: &str, adb: impl FnMut(&[&str]) -> Result<String, String>) -> Result<(), String> {
     let mut app = App(adb);
-    app.open()?;
-    let (screen, open) = app.to_list()?;
-    let (_, card) = app.walk(screen, |listed| listed.name == name)?;
-    let card = card.ok_or("That party isn't in PS App's list any more. Press Find parties again.")?;
-    app.tap(card)?;
-    let screen = app.look()?;
-    if parse(&screen).is_some_and(|party| party.name == name) {
-        return Ok(());
-    }
+    let inside = |screen: &str| parse(screen).is_some_and(|party| party.name == name);
+    // "Join on this Device"; the same button starts a new party on an old one.
     let join = |node: &str| {
-        [attr(node, "text"), attr(node, "content-desc")].iter().any(|label| label == "Join" || label == "Join Party")
+        attr(node, "resource-id") == "join-party-button" && attr(node, "content-desc").starts_with("Join")
     };
-    if let Some(button) = find(&screen, join) {
-        app.tap(button)?;
-        if parse(&app.look()?).is_some_and(|party| party.name == name) {
+    let mut was_in = None;
+    // PS App can leave a party's screen blank until it's started again.
+    for restarted in [false, true] {
+        if restarted {
+            app.shell(&format!("am force-stop {PS_APP}"))?;
+        }
+        app.open()?;
+        let (screen, open) = app.to_list()?;
+        was_in = was_in.or(open);
+        let (_, card) = app.walk(screen, |listed| listed.name == name)?;
+        let card = card.ok_or("That party isn't in PS App's list any more. Press Find parties again.")?;
+        app.tap(card)?;
+        // It shows a blank screen while it fetches a party.
+        let screen = app.wait_for(|screen| inside(screen) || find(screen, join).is_some())?;
+        if inside(&screen) {
             return Ok(());
         }
+        if let Some(button) = find(&screen, join) {
+            app.tap(button)?;
+            if inside(&app.wait_for(inside)?) {
+                return Ok(());
+            }
+        }
     }
-    let still = open.map_or(String::new(), |open| format!(" You were in {open}."));
+    let still = was_in.map_or(String::new(), |open| format!(" You were in {open}."));
     Err(format!("PS App didn't join by itself. Finish it on your phone.{still}"))
 }
 
@@ -267,6 +300,7 @@ mod tests {
     use super::*;
 
     const SCREEN: &str = r#"<?xml version='1.0'?><hierarchy>
+<node text="" resource-id="party-room" content-desc="" />
 <node text="Sam &amp; Co&apos;s Party" resource-id="user-strand-description" content-desc="" />
 <node text="In party (2/16)" resource-id="section-header-title" content-desc="" />
 <node text="" resource-id="party-room-list-item-Sam_01" content-desc="Sam_01, Online">
@@ -298,13 +332,19 @@ mod tests {
         inside: &'static str,
         ran: Vec<String>,
         front: bool,
+        /// Screen reads that fail first, as while PS App is still drawing.
+        busy: usize,
+        /// Reads of the other party's screen while it's still blank.
+        loading: usize,
+        /// PS App shows nothing for a party until it's closed and opened again.
+        stuck: bool,
     }
 
     const CARDS: [(&str, &str); 2] = [("Mine", "You"), ("Theirs &amp; co", "Sam_01")];
 
     impl Fake {
         fn new(screen: &'static str) -> Self {
-            Fake { screen, page: 0, inside: "Mine", ran: Vec::new(), front: false }
+            Fake { screen, page: 0, inside: "Mine", ran: Vec::new(), front: false, busy: 0, loading: 0, stuck: false }
         }
 
         fn run(&mut self, args: &[&str]) -> Result<String, String> {
@@ -313,7 +353,10 @@ mod tests {
             if command.contains("mCurrentFocus") {
                 return Ok(if self.front { "com.scee.psxandroid" } else { "launcher" }.into());
             }
-            if command.contains("KEYCODE_BACK") && self.screen == "room" {
+            if command.contains("am force-stop") {
+                (self.screen, self.stuck) = ("list", false);
+                self.page = 0;
+            } else if command.contains("KEYCODE_BACK") && (self.screen == "room" || self.screen == "preview") {
                 self.screen = "list";
             } else if command.contains("input swipe") {
                 let x: Vec<i32> = command.split(' ').filter_map(|w| w.parse().ok()).collect();
@@ -326,9 +369,13 @@ mod tests {
                     _ => {}
                 }
             } else if command.contains("uiautomator") {
+                if self.busy > 0 {
+                    self.busy -= 1;
+                    return Ok("ERROR: could not get idle state.".into());
+                }
                 return Ok(match self.screen {
                     "room" => format!(
-                        r#"<node text="{}" resource-id="user-strand-description" /><node text="In party (1/16)" resource-id="section-header-title" />"#,
+                        r#"<node resource-id="party-room" /><node text="{}" resource-id="user-strand-description" /><node text="In party (1/16)" resource-id="section-header-title" />"#,
                         self.inside
                     ),
                     "list" => {
@@ -337,7 +384,12 @@ mod tests {
                             r#"<node resource-id="parties-section-header" bounds="[0,400][1080,490]" /><node resource-id="party-strand-item" bounds="[80,500][1000,800]" /><node text="{name}" resource-id="party-strand-item-title" bounds="[270,570][600,630]" /><node text="{members}" resource-id="party-strand-item-member" /><node resource-id="party-strand-item" bounds="[1040,500][1080,800]" />"#
                         )
                     }
-                    "preview" => r#"<node text="Join Party" resource-id="preview-join" bounds="[850,850][950,950]" />"#.into(),
+                    "preview" if self.stuck => r#"<node resource-id="party-screen" />"#.into(),
+                    "preview" if self.loading > 0 => {
+                        self.loading -= 1;
+                        r#"<node resource-id="party-screen" bounds="[0,0][1080,2298]" />"#.into()
+                    }
+                    "preview" => r#"<node resource-id="party-screen" /><node resource-id="party-detail" /><node text="Theirs &amp; co" resource-id="user-strand-description" /><node text="In party (1/16)" resource-id="section-header-title" /><node content-desc="Join on this Device" resource-id="join-party-button" bounds="[850,850][950,950]" />"#.into(),
                     _ => return Err("locked".into()),
                 });
             }
@@ -375,6 +427,21 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_the_partys_screen_to_load() {
+        let mut phone = Fake::new("list");
+        phone.loading = 4;
+        assert_eq!(join_with("Theirs & co", |args| phone.run(args)), Ok(()));
+    }
+
+    #[test]
+    fn a_blank_party_screen_restarts_ps_app_once() {
+        let mut phone = Fake::new("list");
+        phone.stuck = true;
+        assert_eq!(join_with("Theirs & co", |args| phone.run(args)), Ok(()));
+        assert_eq!(phone.ran.iter().filter(|c| c.contains("am force-stop")).count(), 1);
+    }
+
+    #[test]
     fn a_party_that_has_gone_is_not_tapped() {
         let mut phone = Fake::new("list");
         assert!(join_with("Gone", |args| phone.run(args)).is_err());
@@ -385,6 +452,25 @@ mod tests {
     fn a_locked_phone_says_so() {
         let mut phone = Fake::new("locked");
         assert_eq!(list_with(|args| phone.run(args)), Err(UNLOCK.to_owned()));
+    }
+
+    #[test]
+    fn a_screen_still_being_drawn_is_read_again() {
+        let mut phone = Fake::new("list");
+        phone.busy = 2;
+        assert_eq!(list_with(|args| phone.run(args)).map(|l| l.len()), Ok(2));
+    }
+
+    #[test]
+    fn a_party_you_are_only_looking_at_is_not_yours() {
+        let mut phone = Fake::new("preview");
+        assert_eq!(parse(&phone.run(&["exec-out", "uiautomator"]).unwrap()), None);
+    }
+
+    #[test]
+    fn leaves_a_partys_preview_to_get_to_the_list() {
+        let mut phone = Fake::new("preview");
+        assert_eq!(list_with(|args| phone.run(args)).map(|l| l.len()), Ok(2));
     }
 
     #[test]
