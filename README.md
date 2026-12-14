@@ -21,6 +21,10 @@ Friends, your mic and music each have a level bar, a volume slider and a button 
 
 A release is a tag such as `v0.2.0` with two files, `EQcall.exe` and `EQcall.apk`.
 
+## Screen
+
+**Screen** shows your phone's screen in EQcall, so what plays in PS App shows on the PC. It needs [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`). The phone must be unlocked. Some apps block screen recording and show black.
+
 ## Deafen and the party
 
 **Deafen** turns your friends off and mutes your mic. Press it again and your mic goes back to how it was.

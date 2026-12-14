@@ -9,6 +9,7 @@ mod core;
 mod platform;
 mod party;
 mod remote;
+mod screen;
 mod session;
 mod settings;
 mod setup;
@@ -24,6 +25,7 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
+use crate::screen::Screen;
 use crate::{platform::{startup, tray}, settings::Settings, setup::Setup, update::{State, Updater}};
 use crate::{core::AudioOutputDevice, shortcuts::Action, shortcuts::SharedBoard, session::Session, session::Status, share_audio::App, share_audio::Source};
 
@@ -118,6 +120,9 @@ struct EqCall {
     at_startup: bool,
     updater: Updater,
     setup: Setup,
+    screen: Screen,
+    screen_open: bool,
+    screen_texture: Option<egui::TextureHandle>,
     /// Whether there's a tray icon to come back from.
     tray: bool,
     /// Frames still to draw before hiding, when started in the tray.
@@ -476,6 +481,52 @@ impl EqCall {
         });
     }
 
+    /// The phone's screen, as it is now.
+    fn screen_page(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
+        if let Some(pixels) = self.screen.take_picture() {
+            let picture = egui::ColorImage::from_rgb([screen::SIDE; 2], &pixels);
+            match &mut self.screen_texture {
+                Some(texture) => texture.set(picture, egui::TextureOptions::LINEAR),
+                None => self.screen_texture = Some(ui.ctx().load_texture("screen", picture, egui::TextureOptions::LINEAR)),
+            }
+        }
+        if let Some(why) = self.screen.problem() {
+            ui.label(RichText::new(why).color(RED));
+        } else if phone.is_none() {
+            ui.label(RichText::new("No phone. Turn on USB or wireless debugging on it.").color(AMBER));
+        } else if self.screen_texture.is_none() {
+            ui.label(RichText::new("Waiting for the phone's screen. Unlock it if nothing shows.").color(SOFT));
+        }
+        if !self.screen.running()
+            && let Some(phone) = phone
+        {
+            let again = egui::Button::new(RichText::new("Try again").color(INK)).fill(RAISED).corner_radius(8);
+            if ui.add_sized([200.0, 36.0], again).clicked() {
+                self.show_screen(phone, ui.ctx());
+            }
+        }
+        if let Some(texture) = &self.screen_texture {
+            let side = ui.available_width().min(ui.available_height()).max(200.0);
+            ui.vertical_centered(|ui| {
+                let image = egui::Image::new(egui::load::SizedTexture::new(texture, [side, side]));
+                ui.add(image).widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "The phone's screen")
+                });
+            });
+        }
+    }
+
+    fn show_screen(&mut self, phone: &adb::Phone, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.screen.start(phone.serial.clone(), move || ctx.request_repaint());
+    }
+
+    fn close_screen(&mut self) {
+        self.screen.stop();
+        self.screen_open = false;
+        self.screen_texture = None;
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
         ui.spacing_mut().interact_size.y = 32.0;
         let mut settings = *self.settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -589,6 +640,8 @@ impl eframe::App for EqCall {
         if keep && !QUIT.load(Ordering::Acquire) && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::hide();
+            // Nobody is watching it.
+            self.close_screen();
         }
         // Not on the first frame: the window is shown after it's drawn.
         if self.hide_in > 0 {
@@ -619,7 +672,7 @@ impl eframe::App for EqCall {
                 ui.label(RichText::new("EQcall").size(26.0).strong().color(INK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let news = matches!(self.updater.state(), State::Available(_) | State::Ready(_));
-                    let (text, fill, ink) = match (self.settings_open, news) {
+                    let (text, fill, ink) = match (self.settings_open || self.screen_open, news) {
                         (true, _) => ("Back", RAISED, INK),
                         (false, true) => ("Settings: update", LIME, GROUND),
                         (false, false) => ("Settings", RAISED, INK),
@@ -629,8 +682,24 @@ impl eframe::App for EqCall {
                         .corner_radius(8)
                         .min_size([0.0, 32.0].into());
                     if ui.add(button).clicked() {
-                        self.settings_open = !self.settings_open;
-                        self.at_startup = startup::enabled();
+                        if self.screen_open {
+                            self.close_screen();
+                        } else {
+                            self.settings_open = !self.settings_open;
+                            self.at_startup = startup::enabled();
+                        }
+                    }
+                    if !self.settings_open && !self.screen_open {
+                        let watch = egui::Button::new(RichText::new("Screen").color(INK))
+                            .fill(RAISED)
+                            .corner_radius(8)
+                            .min_size([0.0, 32.0].into());
+                        if ui.add_enabled(picked.is_some(), watch).clicked()
+                            && let Some(phone) = &picked
+                        {
+                            self.screen_open = true;
+                            self.show_screen(phone, ui.ctx());
+                        }
                     }
                     let label = picked.as_ref().map_or_else(|| "No phone".to_owned(), adb::Phone::label);
                     egui::ComboBox::from_id_salt("phone").selected_text(label).show_ui(ui, |ui| {
@@ -644,6 +713,10 @@ impl eframe::App for EqCall {
                 });
             });
             ui.add_space(8.0);
+            if self.screen_open {
+                self.screen_page(ui, picked.as_ref());
+                return;
+            }
             if self.settings_open {
                 self.settings_page(ui, picked.as_ref());
                 return;
@@ -707,6 +780,7 @@ impl eframe::App for EqCall {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         tray::remove();
+        self.screen.stop();
         self.session.stop();
         share_audio::stop();
         // Busy pairing right now: the reverse dies with the cable anyway.
@@ -809,6 +883,9 @@ fn main() -> eframe::Result {
                 at_startup: startup::enabled(),
                 updater,
                 setup: Setup::default(),
+                screen: Screen::default(),
+                screen_open: false,
+                screen_texture: None,
                 tray,
                 hide_in: if hidden && tray { 2 } else { 0 },
             }))
