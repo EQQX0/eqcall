@@ -37,6 +37,8 @@ The party card shows the party's name and who is in it. Press **Refresh**: your 
 
 EQcall on the phone is a remote for the PC app. It shows where the party is and has the same controls: move the party or send it back, deafen, mute your mic, pause the music. No sound goes through it.
 
+**Without a cable:** in **Settings**, press **Pair with QR code**, then on the phone open Developer options, Wireless debugging, **Pair device with QR code** and scan it. Both need the same Wi-Fi.
+
 **Set it up from the PC:** turn on USB or wireless debugging on the phone, then open **Settings** in EQcall on the PC and press **Set up**. It installs the app, allows its notification and lets it run in the background.
 
 It stays connected while closed, with a quiet notification, and comes back after the phone restarts. Tap **Keep running in the background** in the app and allow it, so the phone doesn't put it to sleep. To turn it off, force stop EQcall in the phone's app settings.

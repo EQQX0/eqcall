@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+qrcode = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 

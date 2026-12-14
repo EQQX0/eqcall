@@ -20,7 +20,7 @@ const PHONE_APP: &str = "com.eqq.eqcall";
 
 /// A secret only this PC and the paired phone know. `RandomState` takes its
 /// keys from the system's random numbers.
-fn token() -> String {
+pub(crate) fn token() -> String {
     let random = || RandomState::new().hash_one(Instant::now());
     format!("{:016x}{:016x}", random(), random())
 }

@@ -7,6 +7,7 @@ mod adb;
 mod core;
 #[path = "win/mod.rs"]
 mod platform;
+mod pair;
 mod party;
 mod remote;
 mod screen;
@@ -26,6 +27,7 @@ use std::{
 use eframe::egui::{self, Color32, RichText};
 
 use crate::screen::Screen;
+use crate::pair::Pairing;
 use crate::{platform::{startup, tray}, settings::Settings, setup::Setup, update::{State, Updater}};
 use crate::{core::AudioOutputDevice, shortcuts::Action, shortcuts::SharedBoard, session::Session, session::Status, share_audio::App, share_audio::Source};
 
@@ -120,6 +122,7 @@ struct EqCall {
     at_startup: bool,
     updater: Updater,
     setup: Setup,
+    pairing: Pairing,
     screen: Screen,
     screen_open: bool,
     screen_texture: Option<egui::TextureHandle>,
@@ -647,6 +650,8 @@ impl EqCall {
             if phone.is_none() {
                 ui.label(RichText::new("No phone. Turn on USB or wireless debugging on it.").color(AMBER));
             }
+            ui.add_space(10.0);
+            pair_section(ui, &self.pairing);
         });
 
         let state = self.updater.state();
@@ -855,6 +860,54 @@ impl eframe::App for EqCall {
     }
 }
 
+/// Pairing a phone over Wi-Fi by having it scan a code.
+fn pair_section(ui: &mut egui::Ui, pairing: &Pairing) {
+    let state = pairing.state();
+    let waiting = matches!(state, pair::State::Waiting(_));
+    let text = if waiting { "Cancel" } else { "Pair with QR code" };
+    let button = egui::Button::new(RichText::new(text).color(INK)).fill(RAISED).corner_radius(8);
+    if ui.add_sized([200.0, 36.0], button).clicked() {
+        if waiting {
+            pairing.cancel();
+        } else {
+            let ctx = ui.ctx().clone();
+            pairing.start(move || ctx.request_repaint());
+        }
+    }
+    match state {
+        pair::State::Waiting(code) => {
+            ui.label(RichText::new(
+                "On the phone: Developer options, Wireless debugging, Pair device with QR code. Use the same Wi-Fi as this PC.",
+            ).color(SOFT));
+            draw_code(ui, &code);
+        }
+        pair::State::Done => {
+            ui.label(RichText::new("Paired. The phone shows at the top in a moment.").color(LIME));
+        }
+        pair::State::Failed(why) => {
+            ui.label(RichText::new(why).color(RED));
+        }
+        pair::State::Idle => {}
+    }
+}
+
+/// The code, dark on white with the white edge scanners need.
+fn draw_code(ui: &mut egui::Ui, code: &pair::Code) {
+    const EDGE: usize = 4;
+    // Whole pixels per square, so the squares meet without seams.
+    let scale = ui.ctx().pixels_per_point();
+    let square = (240.0 * scale / (code.side + 2 * EDGE) as f32).floor() / scale;
+    let side = square * (code.side + 2 * EDGE) as f32;
+    let (area, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "Pairing QR code"));
+    ui.painter().rect_filled(area, 8.0, egui::Color32::WHITE);
+    for (at, _) in code.dark.iter().enumerate().filter(|(_, dark)| **dark) {
+        let place = egui::vec2((at % code.side + EDGE) as f32, (at / code.side + EDGE) as f32);
+        let cell = egui::Rect::from_min_size(area.min + place * square, egui::Vec2::splat(square));
+        ui.painter().rect_filled(cell, 0.0, egui::Color32::BLACK);
+    }
+}
+
 /// Does what a shortcut says, even while the window is minimized.
 fn watch_shortcuts(board: SharedBoard, session: Session, target: Arc<Mutex<Option<String>>>, ctx: egui::Context) {
     let repaint = ctx.clone();
@@ -948,6 +1001,7 @@ fn main() -> eframe::Result {
                 at_startup: startup::enabled(),
                 updater,
                 setup: Setup::default(),
+                pairing: Pairing::default(),
                 screen: Screen::default(),
                 screen_open: false,
                 screen_texture: None,
