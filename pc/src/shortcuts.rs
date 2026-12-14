@@ -29,7 +29,7 @@ pub fn lock(board: &SharedBoard) -> MutexGuard<'_, Board> {
 /// Watches the keyboard from now on, and calls `run` for each shortcut pressed.
 pub fn watch(board: SharedBoard, mut run: impl FnMut(Action) + Send + 'static, changed: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
-        let mut held = [false; 4];
+        let mut held = [false; Action::ALL.len()];
         let mut before = [false; 256];
         loop {
             std::thread::sleep(Duration::from_millis(15));
@@ -71,10 +71,11 @@ pub enum Action {
     Friends,
     Music,
     Party,
+    Fill,
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [Action::Mic, Action::Friends, Action::Music, Action::Party];
+    pub const ALL: [Action; 5] = [Action::Mic, Action::Friends, Action::Music, Action::Party, Action::Fill];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -82,6 +83,7 @@ impl Action {
             Action::Friends => "Deafen",
             Action::Music => "Pause music",
             Action::Party => "Move party",
+            Action::Fill => "Fill window",
         }
     }
 }
@@ -91,12 +93,12 @@ pub type Key = u16;
 
 /// Each action's two keys, in the order of [`Action::ALL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shortcuts([[Key; 2]; 4]);
+pub struct Shortcuts([[Key; 2]; Action::ALL.len()]);
 
 impl Default for Shortcuts {
-    /// Alt with M, D, End and Enter.
+    /// Alt with M, D, End, Enter and F.
     fn default() -> Self {
-        Shortcuts([[0x12, 0x4D], [0x12, 0x44], [0x12, 0x23], [0x12, 0x0D]])
+        Shortcuts([[0x12, 0x4D], [0x12, 0x44], [0x12, 0x23], [0x12, 0x0D], [0x12, 0x46]])
     }
 }
 
@@ -122,7 +124,7 @@ impl Shortcuts {
 
     /// The actions whose two keys have just become held. `held` remembers
     /// which were held last time.
-    pub fn fired(&self, held: &mut [bool; 4], down: impl Fn(Key) -> bool) -> Vec<Action> {
+    pub fn fired(&self, held: &mut [bool; Action::ALL.len()], down: impl Fn(Key) -> bool) -> Vec<Action> {
         Action::ALL
             .into_iter()
             .filter(|&action| {
@@ -237,9 +239,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcuts_to_start_with_are_alt_with_m_d_end_and_enter() {
+    fn the_shortcuts_to_start_with_are_alt_with_m_d_end_enter_and_f() {
         let names = Action::ALL.map(|a| Shortcuts::default().get(a).map(name).join(" + "));
-        assert_eq!(names, ["Alt + M", "Alt + D", "Alt + End", "Alt + Enter"]);
+        assert_eq!(names, ["Alt + M", "Alt + D", "Alt + End", "Alt + Enter", "Alt + F"]);
         assert_eq!(Action::Friends.label(), "Deafen");
     }
 
@@ -249,6 +251,13 @@ mod tests {
         shortcuts.set(Action::Mic, 1, 0x4E).unwrap();
         assert_eq!(Shortcuts::from_text(&shortcuts.to_text()), shortcuts);
         assert_eq!(Shortcuts::from_text("nonsense\n99999 1"), Shortcuts::default());
+    }
+
+    #[test]
+    fn shortcuts_saved_before_fill_window_get_its_default() {
+        let saved = Shortcuts::from_text("18 78\n18 68\n18 35\n18 13\n");
+        assert_eq!(saved.get(Action::Mic), [18, 78]);
+        assert_eq!(saved.get(Action::Fill).map(name), ["Alt", "F"]);
     }
 
     #[test]
@@ -264,7 +273,7 @@ mod tests {
     fn fires_once_when_both_keys_go_down() {
         let shortcuts = Shortcuts::default();
         let [first, second] = shortcuts.get(Action::Mic);
-        let mut held = [false; 4];
+        let mut held = [false; Action::ALL.len()];
         assert!(shortcuts.fired(&mut held, |k| k == first).is_empty());
         assert_eq!(shortcuts.fired(&mut held, |k| k == first || k == second), vec![Action::Mic]);
         assert!(shortcuts.fired(&mut held, |k| k == first || k == second).is_empty(), "still held");

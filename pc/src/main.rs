@@ -8,8 +8,8 @@ mod core;
 #[path = "win/mod.rs"]
 mod platform;
 mod pair;
-mod party;
 mod remote;
+mod control;
 mod screen;
 mod session;
 mod settings;
@@ -26,7 +26,7 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::screen::Screen;
+use crate::{control::Control, screen::Screen};
 use crate::pair::Pairing;
 use crate::{platform::{startup, tray}, settings::Settings, setup::Setup, update::{State, Updater}};
 use crate::{core::AudioOutputDevice, shortcuts::Action, shortcuts::SharedBoard, session::Session, session::Status, share_audio::App, share_audio::Source};
@@ -42,6 +42,12 @@ const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB4, 0x43);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x8F);
 /// The height of a level bar and its slider.
 const BAR: f32 = 180.0;
+/// How much wider the window is with the phone's screen beside the page: held
+/// upright, and on its side.
+const SCREEN_WIDTH: f32 = 380.0;
+const WIDE_SCREEN_WIDTH: f32 = 760.0;
+/// The window can't be made smaller than this, unless the phone fills it.
+const SMALLEST: [f32; 2] = [520.0, 600.0];
 /// How often a running EQcall looks for a newer version.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Quitting for real, past "keep running in the tray".
@@ -117,7 +123,6 @@ struct EqCall {
     target: Arc<Mutex<Option<String>>>,
     pictures: Pictures,
     links: Arc<Mutex<remote::Links>>,
-    party: Arc<Mutex<Looked>>,
     settings: Arc<Mutex<Settings>>,
     settings_open: bool,
     settings_problem: Option<String>,
@@ -127,82 +132,35 @@ struct EqCall {
     pairing: Pairing,
     screen: Screen,
     screen_open: bool,
+    /// The phone being watched.
+    screen_serial: Option<String>,
+    control: Control,
+    /// The pen as it was last put on the phone: its buttons and place.
+    pen: (u8, [f32; 2]),
+    /// The pen stays off the screen until then, while the wheel's swipes run.
+    pen_away: f64,
+    /// The phone that was turned, and how to put it back.
+    rotated: Option<(String, String)>,
+    /// How much of the window the screen takes.
+    side_width: f32,
+    /// The screen fills the window, with nothing else in it.
+    full: bool,
+    full_since: f64,
+    /// The phone is to fill the window as soon as its picture is in.
+    fill_wanted: bool,
+    /// The window shape last asked for while the phone fills it.
+    filled: egui::Vec2,
+    /// The window's size and place before it did.
+    before_full: egui::Vec2,
+    place_before_full: Option<egui::Pos2>,
+    /// The window isn't resized to suit the phone until then, while both
+    /// settle after it filled the window.
+    settle_until: f64,
     screen_texture: Option<egui::TextureHandle>,
     /// Whether there's a tray icon to come back from.
     tray: bool,
     /// Frames still to draw before hiding, when started in the tray.
     hide_in: u8,
-}
-
-/// The last look at the party on the phone.
-#[derive(Default)]
-struct Looked {
-    party: Option<party::Party>,
-    /// The phone `party` was read from.
-    serial: Option<String>,
-    /// The parties PS App listed at the last Find parties.
-    parties: Option<Vec<party::Listed>>,
-    problem: Option<String>,
-    /// PS App is being driven right now.
-    reading: bool,
-}
-
-/// What a press on the party card asks of PS App.
-enum PartyJob {
-    Read,
-    List,
-    Join(String),
-}
-
-/// Clears the card once the phone has left the party it shows, so old names
-/// don't stay up.
-fn forget_left_parties(looked: Arc<Mutex<Looked>>, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        // Seen out of a call twice running, as one look can land mid-change.
-        let mut out = 0;
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let serial = {
-                let looked = looked.lock().unwrap_or_else(|e| e.into_inner());
-                looked.serial.clone().filter(|_| looked.party.is_some() && !looked.reading)
-            };
-            out = if serial.is_some_and(|serial| party::left(&serial)) { out + 1 } else { 0 };
-            if out == 2 {
-                let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
-                // The list says which one you're in, so it's out of date too.
-                (looked.party, looked.parties, out) = (None, None, 0);
-                ctx.request_repaint();
-            }
-        }
-    });
-}
-
-/// Does `job` on the phone, on its own thread.
-fn party_job(looked: Arc<Mutex<Looked>>, serial: String, job: PartyJob, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        let lock = || looked.lock().unwrap_or_else(|e| e.into_inner());
-        lock().serial = Some(serial.clone());
-        match job {
-            PartyJob::Read => match party::read(&serial) {
-                Ok(found) => (lock().party, lock().problem) = (Some(found), None),
-                // Old names would read as current ones.
-                Err(why) => (lock().party, lock().problem) = (None, Some(why)),
-            },
-            PartyJob::List => match party::list(&serial) {
-                Ok(found) => (lock().parties, lock().problem) = (Some(found), None),
-                Err(why) => (lock().parties, lock().problem) = (None, Some(why)),
-            },
-            PartyJob::Join(name) => {
-                let joined = party::join(&serial, &name);
-                // The list says who's where, which has just changed.
-                let party = joined.is_ok().then(|| party::read(&serial).ok()).flatten();
-                let mut looked = lock();
-                (looked.party, looked.parties, looked.problem) = (party, None, joined.err());
-            }
-        }
-        lock().reading = false;
-        ctx.request_repaint();
-    });
 }
 
 fn look_around(
@@ -271,6 +229,9 @@ fn link_phones(links: &mut remote::Links, phones: &[adb::Phone], session: &Sessi
     );
 }
 
+/// Fill window's shortcut has been pressed.
+static FILL: AtomicBool = AtomicBool::new(false);
+
 /// What a shortcut or a button on the phone does.
 fn act(action: Action, session: &Session, serial: Option<String>, ctx: &egui::Context) {
     match action {
@@ -285,6 +246,8 @@ fn act(action: Action, session: &Session, serial: Option<String>, ctx: &egui::Co
             let ctx = ctx.clone();
             session.toggle(serial, move || ctx.request_repaint());
         }
+        // The window does this one itself, at its next frame.
+        Action::Fill => FILL.store(tray::showing(), Ordering::Release),
     }
     ctx.request_repaint();
 }
@@ -445,94 +408,6 @@ impl EqCall {
         self.music_problem = None;
     }
 
-    /// The party's name and players, as PS App showed them at the last Refresh.
-    fn party_card(&self, ui: &mut egui::Ui, serial: Option<&str>) {
-        egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let mut looked = self.party.lock().unwrap_or_else(|e| e.into_inner());
-            let name = looked.party.as_ref().map_or("Party", |p| p.name.as_str());
-            let mut job = None;
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let button = egui::Button::new(RichText::new("Refresh").color(INK)).fill(RAISED).corner_radius(8);
-                    let enabled = serial.is_some() && !looked.reading;
-                    if ui.add_enabled(enabled, button.min_size([96.0, 32.0].into())).clicked() {
-                        job = Some(PartyJob::Read);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let name = RichText::new(name).size(16.0).strong().color(INK);
-                        ui.add(egui::Label::new(name).truncate());
-                    });
-                });
-            });
-            match &looked.party {
-                Some(party) => {
-                    ui.label(RichText::new(format!("In party ({})", party.count)).color(SOFT));
-                    ui.horizontal_wrapped(|ui| {
-                        for player in &party.players {
-                            let (text, ink) = if player.owner {
-                                (format!("{} (owner)", player.name), LIME)
-                            } else {
-                                (player.name.clone(), INK)
-                            };
-                            egui::Frame::new().fill(RAISED).corner_radius(8).inner_margin(8).show(ui, |ui| {
-                                ui.label(RichText::new(text).color(ink));
-                            });
-                        }
-                    });
-                }
-                None => {
-                    ui.label(RichText::new("Refresh opens PS App on your phone for a moment.").color(SOFT));
-                }
-            }
-            ui.add_space(8.0);
-            let enabled = serial.is_some() && !looked.reading;
-            let find = egui::Button::new(RichText::new("Find parties").color(INK)).fill(RAISED).corner_radius(8);
-            let width = ui.available_width();
-            if ui.add_enabled_ui(enabled, |ui| ui.add_sized([width, 32.0], find)).inner.clicked() {
-                job = Some(PartyJob::List);
-            }
-            for listed in looked.parties.iter().flatten() {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if listed.members == "You" {
-                            ui.label(RichText::new("You're in it").color(LIME));
-                        } else {
-                            let join = egui::Button::new(RichText::new("Join").color(INK)).fill(RAISED).corner_radius(8);
-                            let join = ui.add_enabled(enabled, join.min_size([96.0, 32.0].into()));
-                            // Every row says "Join"; a screen reader needs to know which.
-                            join.widget_info(|| {
-                                let label = format!("Join {}", listed.name);
-                                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
-                            });
-                            if join.clicked() {
-                                job = Some(PartyJob::Join(listed.name.clone()));
-                            }
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.vertical(|ui| {
-                                ui.add(egui::Label::new(RichText::new(&listed.name).color(INK)).truncate());
-                                ui.add(egui::Label::new(RichText::new(&listed.members).color(SOFT)).truncate());
-                            });
-                        });
-                    });
-                });
-            }
-            if looked.reading {
-                ui.label(RichText::new("Working on your phone. Leave it unlocked.").color(AMBER));
-            }
-            if let Some(why) = &looked.problem {
-                ui.label(RichText::new(why).color(RED));
-            }
-            if let Some(job) = job
-                && let Some(serial) = serial.map(str::to_owned)
-            {
-                looked.reading = true;
-                party_job(self.party.clone(), serial, job, ui.ctx().clone());
-            }
-        });
-    }
-
     /// The two keys of each shortcut; clicking one changes it.
     fn shortcut_card(&mut self, ui: &mut egui::Ui) {
         egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
@@ -577,10 +452,21 @@ impl EqCall {
         });
     }
 
-    /// The phone's screen, as it is now.
-    fn screen_page(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
-        if let Some(pixels) = self.screen.take_picture() {
-            let picture = egui::ColorImage::from_rgb([screen::SIDE; 2], &pixels);
+    /// The phone's screen beside the page. The mouse works it like a finger.
+    fn screen_panel(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
+        // Another phone picked: watch that one.
+        if let Some(phone) = phone
+            && self.screen_serial.as_ref() != Some(&phone.serial)
+        {
+            self.show_screen(phone, ui.ctx());
+        }
+        // Esc brings the controls back, and so does having nothing to show.
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if self.full && (esc || phone.is_none() || self.screen.problem().is_some()) {
+            self.leave_full(ui.ctx());
+        }
+        if let Some((shape, pixels)) = self.screen.take_picture() {
+            let picture = egui::ColorImage::from_rgb(shape, &pixels);
             match &mut self.screen_texture {
                 Some(texture) => texture.set(picture, egui::TextureOptions::LINEAR),
                 None => self.screen_texture = Some(ui.ctx().load_texture("screen", picture, egui::TextureOptions::LINEAR)),
@@ -601,26 +487,263 @@ impl EqCall {
                 self.show_screen(phone, ui.ctx());
             }
         }
-        if let Some(texture) = &self.screen_texture {
-            let side = ui.available_width().min(ui.available_height()).max(200.0);
+        let (Some(phone), Some(texture), Some(size)) = (phone, self.screen_texture.clone(), self.screen.size()) else {
+            return;
+        };
+        let wanted = if size.0 > size.1 { WIDE_SCREEN_WIDTH } else { SCREEN_WIDTH };
+        let serial = phone.serial.as_str();
+        // Asked for by shortcut, perhaps before there was a picture.
+        if std::mem::take(&mut self.fill_wanted) && !self.full {
+            self.fill_window(ui.ctx(), serial, size);
+        }
+        if self.full {
+            self.shape_window(ui.ctx(), size);
+        }
+        let time = ui.input(|i| i.time);
+        if wanted != self.side_width && !self.full && time >= self.settle_until {
+            widen(ui.ctx(), wanted - self.side_width);
+            self.side_width = wanted;
+        }
+        // Filling the window is the picture alone; otherwise room is kept under
+        // it for the hint and the buttons.
+        let room = if self.full {
+            ui.available_size()
+        } else {
+            egui::vec2(ui.available_width() - 10.0, (ui.available_height() - 80.0).max(200.0))
+        };
+        let shape = texture.size_vec2();
+        let shown = shape * (room.x / shape.x).min(room.y / shape.y);
+        let image = egui::Image::new(egui::load::SizedTexture::new(&texture, shown)).sense(egui::Sense::click_and_drag());
+        let response = if self.full {
+            ui.centered_and_justified(|ui| ui.add(image)).inner
+        } else {
             ui.vertical_centered(|ui| {
-                let image = egui::Image::new(egui::load::SizedTexture::new(texture, [side, side]));
-                ui.add(image).widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "The phone's screen")
-                });
-            });
+                ui.add_space(5.0);
+                let picture = ui.add(image);
+                ui.add_space(5.0);
+                picture
+            })
+            .inner
+        };
+        // A coloured edge, heavier while the mouse is on the phone.
+        let edge = egui::Stroke::new(if response.contains_pointer() { 4.0 } else { 2.0 }, LIME);
+        let (drawn, side) = if self.full {
+            (egui::Rect::from_center_size(response.rect.center(), shown), egui::StrokeKind::Inside)
+        } else {
+            (response.rect, egui::StrokeKind::Outside)
+        };
+        ui.painter().rect_stroke(drawn, 6, edge, side);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "The phone's screen"));
+
+        self.use_phone(ui, &response, serial, size);
+        if self.full {
+            // Said for a few seconds: there are no buttons to show the way out.
+            let left = self.full_since + 5.0 - ui.input(|i| i.time);
+            if left > 0.0 {
+                let font = egui::FontId::proportional(20.0);
+                let words = format!("{} or Esc brings the controls back. Right-click is Back.", self.fill_keys());
+                let painter = ui.painter();
+                let words = painter.layout_no_wrap(words.to_owned(), font, INK);
+                let at = egui::pos2(drawn.center().x - words.size().x / 2.0, drawn.top() + 24.0);
+                let back = egui::Rect::from_min_size(at, words.size()).expand(12.0);
+                painter.rect_filled(back, 10, GROUND.gamma_multiply(0.85));
+                painter.galley(at, words, INK);
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
+            }
+            return;
+        }
+        ui.vertical_centered(|ui| ui.label(RichText::new("Your mouse works on the picture. Right-click is Back.").color(SOFT)));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 5.0;
+            let button = |name| egui::Button::new(RichText::new(name).color(INK)).fill(RAISED).corner_radius(8);
+            for (name, key) in [("Back", 4), ("Home", 3), ("Recents", 187)] {
+                if ui.add_sized([width, 32.0], button(name)).clicked() {
+                    self.control.send(serial, format!("input keyevent {key}"));
+                }
+            }
+            if ui.add_sized([width, 32.0], button("Rotate")).clicked() {
+                self.turn(serial, size);
+            }
+            let keys = format!("Shortcut: {}", self.fill_keys());
+            if ui.add_sized([width, 32.0], button("Fill window")).on_hover_text(keys).clicked() {
+                self.fill_window(ui.ctx(), serial, size);
+            }
+        });
+    }
+
+    /// Fill window's shortcut, as it's written.
+    fn fill_keys(&self) -> String {
+        shortcuts::lock(&self.board).shortcuts.get(Action::Fill).map(shortcuts::name).join(" + ")
+    }
+
+    /// Gives the whole window to the phone, turned on its side if what it shows
+    /// can turn.
+    fn fill_window(&mut self, ctx: &egui::Context, serial: &str, size: control::Size) {
+        let (time, inner, outer) =
+            ctx.input(|i| (i.time, i.viewport().inner_rect, i.viewport().outer_rect));
+        let Some(inner) = inner else { return };
+        self.full = true;
+        self.full_since = time;
+        self.before_full = inner.size();
+        self.place_before_full = outer.map(|o| o.min);
+        self.filled = egui::Vec2::ZERO;
+        // An upright phone makes a narrower window than the controls need.
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(300.0, 300.0)));
+        if size.0 < size.1 {
+            self.turn(serial, size);
+        }
+    }
+
+    /// Resizes the filled window when the phone's shape changes, about its
+    /// middle so it doesn't run off one side.
+    fn shape_window(&mut self, ctx: &egui::Context, size: control::Size) {
+        let shape = egui::Vec2::from(control::window_for(size));
+        let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+        let (Some(inner), Some(outer)) = (inner, outer) else { return };
+        if shape == self.filled {
+            return;
+        }
+        self.filled = shape;
+        let at = egui::pos2((outer.min.x - (shape.x - inner.width()) / 2.0).max(0.0), outer.min.y);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(shape));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+    }
+
+    /// Turns the phone the other way up, keeping how it was to put back.
+    fn turn(&mut self, serial: &str, size: control::Size) {
+        if self.rotated.is_none() {
+            let was = "settings get system accelerometer_rotation; settings get system user_rotation";
+            self.rotated = adb::run(Some(serial), &["shell", was])
+                .ok()
+                .map(|was| (serial.to_owned(), control::restore(&was)));
+        }
+        self.control.send(serial, control::rotate(size));
+    }
+
+    /// Back to the controls, with the window and the phone as they were.
+    fn leave_full(&mut self, ctx: &egui::Context) {
+        self.full = false;
+        self.settle_until = ctx.input(|i| i.time) + 3.0;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::from(SMALLEST)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.before_full));
+        if let Some(at) = self.place_before_full {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+        }
+        self.restore_rotation();
+    }
+
+    /// The mouse over the picture is a pen on the phone.
+    fn use_phone(&mut self, ui: &egui::Ui, response: &egui::Response, serial: &str, size: control::Size) {
+        let rect = response.rect;
+        let facing = self.screen.facing();
+        let place = |at: egui::Pos2| {
+            let at = (at - rect.min) / rect.size();
+            [at.x.clamp(0.0, 1.0), at.y.clamp(0.0, 1.0)]
+        };
+        let over = response.contains_pointer();
+        let (events, latest, now) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos(), i.time));
+        // In order, so a press and its release within one frame both arrive.
+        for event in events {
+            let (buttons, at) = match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    if pressed && over && rect.contains(pos) {
+                        // The pen has to be seen coming before it can touch.
+                        if self.pen.0 == 0 {
+                            self.control.pen(serial, control::NEAR, place(pos), facing);
+                        }
+                        (control::TOUCHING, pos)
+                    } else if !pressed && self.pen.0 == control::TOUCHING {
+                        (control::NEAR, pos)
+                    } else {
+                        continue;
+                    }
+                }
+                egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: true, .. } if over => {
+                    self.control.send(serial, "input keyevent 4".to_owned());
+                    continue;
+                }
+                // A drag goes on past the edge of the picture until let go.
+                egui::Event::PointerMoved(pos) if self.pen.0 == control::TOUCHING => (control::TOUCHING, pos),
+                egui::Event::PointerMoved(pos) if over && rect.contains(pos) && now >= self.pen_away => {
+                    (control::NEAR, pos)
+                }
+                egui::Event::MouseWheel { delta, .. } if over && delta.y != 0.0 && self.pen.0 != control::TOUCHING => {
+                    if let Some(at) = latest {
+                        // Android ignores a swipe while the pen hovers.
+                        self.lift(serial);
+                        self.pen_away = control::pen_away(self.pen_away, now);
+                        self.control.send(serial, control::scroll(size, place(at), delta.y.signum()));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            self.pen = (buttons, place(at));
+            self.control.pen(serial, buttons, self.pen.1, facing);
+        }
+        // Gone from the picture: the pen is taken away.
+        if !over && self.pen.0 == control::NEAR {
+            self.lift(serial);
+        }
+        if over && let Some(at) = latest {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            arrow(ui.painter(), at);
+        }
+    }
+
+    fn lift(&mut self, serial: &str) {
+        if self.pen.0 != 0 {
+            self.pen.0 = 0;
+            self.control.pen(serial, 0, self.pen.1, self.screen.facing());
+        }
+    }
+
+    fn restore_rotation(&mut self) {
+        if let Some((serial, command)) = self.rotated.take() {
+            let _ = adb::run(Some(&serial), &["shell", &command]);
         }
     }
 
     fn show_screen(&mut self, phone: &adb::Phone, ctx: &egui::Context) {
+        if self.screen_serial.as_ref().is_some_and(|serial| *serial != phone.serial) {
+            self.restore_rotation();
+        }
         let ctx = ctx.clone();
+        self.screen_serial = Some(phone.serial.clone());
+        self.screen_texture = None;
         self.screen.start(phone.serial.clone(), move || ctx.request_repaint());
+        // Plugged in now, so it's there by the time the mouse reaches it.
+        self.pen = (0, [0.0; 2]);
+        self.control.pen(&phone.serial, 0, self.pen.1, 0);
     }
 
     fn close_screen(&mut self) {
+        self.fill_wanted = false;
+        self.restore_rotation();
         self.screen.stop();
+        self.control.stop();
         self.screen_open = false;
+        self.screen_serial = None;
         self.screen_texture = None;
+    }
+
+    /// Opens or closes the screen, and widens or narrows the window to suit.
+    fn toggle_screen(&mut self, ctx: &egui::Context, phone: Option<&adb::Phone>) {
+        if self.screen_open && self.full {
+            self.leave_full(ctx);
+            self.close_screen();
+            let size = self.before_full - egui::vec2(self.side_width, 0.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        } else if self.screen_open {
+            self.close_screen();
+            widen(ctx, -self.side_width);
+        } else if let Some(phone) = phone {
+            self.screen_open = true;
+            self.side_width = SCREEN_WIDTH;
+            self.show_screen(phone, ctx);
+            widen(ctx, SCREEN_WIDTH);
+        }
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui, phone: Option<&adb::Phone>) {
@@ -732,6 +855,30 @@ impl EqCall {
     }
 }
 
+/// Windows' arrow, black with a white edge, its tip at `tip`.
+fn arrow(painter: &egui::Painter, tip: egui::Pos2) {
+    let point = |(x, y): (f32, f32)| tip + egui::vec2(x, y);
+    let fill = |corners: &[(f32, f32)]| {
+        let corners = corners.iter().copied().map(point).collect();
+        painter.add(egui::Shape::convex_polygon(corners, Color32::BLACK, egui::Stroke::NONE));
+    };
+    // The shape has notches, so it's filled in pieces that don't.
+    fill(&[(0.0, 0.0), (4.5, 13.0), (0.0, 17.0)]);
+    fill(&[(0.0, 0.0), (12.0, 12.0), (4.5, 13.0)]);
+    fill(&[(4.5, 13.0), (7.5, 12.0), (10.5, 18.5), (7.5, 20.0)]);
+    let edge = [(0.0, 0.0), (12.0, 12.0), (7.5, 12.0), (10.5, 18.5), (7.5, 20.0), (4.5, 13.0), (0.0, 17.0)];
+    let edge = edge.into_iter().map(point).collect();
+    painter.add(egui::Shape::closed_line(edge, egui::Stroke::new(1.5, Color32::WHITE)));
+}
+
+/// Makes the window wider, or narrower when `by` is negative.
+fn widen(ctx: &egui::Context, by: f32) {
+    if let Some(window) = ctx.input(|i| i.viewport().inner_rect) {
+        let size = egui::vec2((window.width() + by).max(520.0), window.height());
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+}
+
 impl eframe::App for EqCall {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let keep = self.tray && self.settings.lock().unwrap_or_else(|e| e.into_inner()).close_to_tray;
@@ -739,7 +886,9 @@ impl eframe::App for EqCall {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::hide();
             // Nobody is watching it.
-            self.close_screen();
+            if self.screen_open {
+                self.toggle_screen(ui.ctx(), None);
+            }
         }
         // Not on the first frame: the window is shown after it's drawn.
         if self.hide_in > 0 {
@@ -762,15 +911,38 @@ impl eframe::App for EqCall {
             .cloned();
         *self.target.lock().unwrap_or_else(|e| e.into_inner()) = picked.as_ref().map(|p| p.serial.clone());
 
+        if FILL.swap(false, Ordering::AcqRel) {
+            if self.full {
+                self.leave_full(ui.ctx());
+            } else if self.screen_open {
+                self.fill_wanted = true;
+            } else if picked.is_some() {
+                self.toggle_screen(ui.ctx(), picked.as_ref());
+                self.fill_wanted = true;
+            }
+        }
+        if self.full && self.screen_open {
+            egui::Frame::new().fill(Color32::BLACK).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.screen_panel(ui, picked.as_ref());
+            });
+            return;
+        }
         egui::Frame::new().fill(GROUND).inner_margin(20).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            let space = ui.available_size();
+            let side = self.screen_open;
+            let width = if side { space.x - self.side_width } else { space.x };
+            let down = egui::Layout::top_down(egui::Align::Min);
+            ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(width, space.y), down, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.horizontal(|ui| {
                 picture(ui, &self.pictures.mark, 36.0);
                 ui.label(RichText::new("EQcall").size(26.0).strong().color(INK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let news = matches!(self.updater.state(), State::Available(_) | State::Ready(_));
-                    let (text, fill, ink) = match (self.settings_open || self.screen_open, news) {
+                    let (text, fill, ink) = match (self.settings_open, news) {
                         (true, _) => ("Back", RAISED, INK),
                         (false, true) => ("Settings: update", LIME, GROUND),
                         (false, false) => ("Settings", RAISED, INK),
@@ -780,24 +952,16 @@ impl eframe::App for EqCall {
                         .corner_radius(8)
                         .min_size([0.0, 32.0].into());
                     if ui.add(button).clicked() {
-                        if self.screen_open {
-                            self.close_screen();
-                        } else {
-                            self.settings_open = !self.settings_open;
-                            self.at_startup = startup::enabled();
-                        }
+                        self.settings_open = !self.settings_open;
+                        self.at_startup = startup::enabled();
                     }
-                    if !self.settings_open && !self.screen_open {
-                        let watch = egui::Button::new(RichText::new("Screen").color(INK))
-                            .fill(RAISED)
-                            .corner_radius(8)
-                            .min_size([0.0, 32.0].into());
-                        if ui.add_enabled(picked.is_some(), watch).clicked()
-                            && let Some(phone) = &picked
-                        {
-                            self.screen_open = true;
-                            self.show_screen(phone, ui.ctx());
-                        }
+                    let text = if self.screen_open { "Hide screen" } else { "Screen" };
+                    let watch = egui::Button::new(RichText::new(text).color(INK))
+                        .fill(RAISED)
+                        .corner_radius(8)
+                        .min_size([0.0, 32.0].into());
+                    if ui.add_enabled(self.screen_open || picked.is_some(), watch).clicked() {
+                        self.toggle_screen(ui.ctx(), picked.as_ref());
                     }
                     let label = picked.as_ref().map_or_else(|| "No phone".to_owned(), adb::Phone::label);
                     egui::ComboBox::from_id_salt("phone").selected_text(label).show_ui(ui, |ui| {
@@ -811,10 +975,6 @@ impl eframe::App for EqCall {
                 });
             });
             ui.add_space(8.0);
-            if self.screen_open {
-                self.screen_page(ui, picked.as_ref());
-                return;
-            }
             if self.settings_open {
                 self.settings_page(ui, picked.as_ref());
                 return;
@@ -865,9 +1025,13 @@ impl eframe::App for EqCall {
                 }
             });
             ui.add_space(12.0);
-            self.party_card(ui, picked.as_ref().map(|p| p.serial.as_str()));
-            ui.add_space(12.0);
             self.mixer(ui, &found);
+            });
+            });
+            if side {
+                let rest = egui::vec2(ui.available_width(), space.y);
+                ui.allocate_ui_with_layout(rest, down, |ui| self.screen_panel(ui, picked.as_ref()));
+            }
             });
         });
         let moving = status == Status::Live
@@ -878,6 +1042,7 @@ impl eframe::App for EqCall {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         tray::remove();
+        self.restore_rotation();
         self.screen.stop();
         self.session.stop();
         share_audio::stop();
@@ -1026,7 +1191,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
             .with_inner_size([580.0, 780.0])
-            .with_min_inner_size([520.0, 600.0]),
+            .with_min_inner_size(SMALLEST),
         ..Default::default()
     };
     let running = exe.clone();
@@ -1046,22 +1211,18 @@ fn main() -> eframe::Result {
             let settings = Arc::new(Mutex::new(Settings::load()));
             let updater = Updater::default();
             update_by_itself(updater.clone(), settings.clone(), cc.egui_ctx.clone());
-            let (party, setup, pairing, screen) =
-                (Arc::<Mutex<Looked>>::default(), Setup::default(), Pairing::default(), Screen::default());
+            let (setup, pairing, screen) = (Setup::default(), Pairing::default(), Screen::default());
             let in_use = {
-                let (session, party, setup, pairing, screen) =
-                    (session.clone(), party.clone(), setup.clone(), pairing.clone(), screen.clone());
+                let (session, setup, pairing, screen) = (session.clone(), setup.clone(), pairing.clone(), screen.clone());
                 move || {
                     matches!(session.status(), Status::Live | Status::Connecting)
                         || share_audio::shared().is_some()
-                        || party.lock().unwrap_or_else(|e| e.into_inner()).reading
                         || setup.state() == setup::State::Working
                         || matches!(pairing.state(), pair::State::Waiting(_))
                         || screen.running()
                 }
             };
             restart_when_free(updater.clone(), links.clone(), running, in_use);
-            forget_left_parties(party.clone(), cc.egui_ctx.clone());
             watch_shortcuts(board.clone(), session.clone(), target.clone(), cc.egui_ctx.clone());
             Ok(Box::new(EqCall {
                 session,
@@ -1073,7 +1234,6 @@ fn main() -> eframe::Result {
                 levels: [0.0; 3],
                 pictures: Pictures::load(&cc.egui_ctx),
                 links,
-                party,
                 settings,
                 settings_open: false,
                 settings_problem: None,
@@ -1083,6 +1243,19 @@ fn main() -> eframe::Result {
                 pairing,
                 screen,
                 screen_open: false,
+                screen_serial: None,
+                control: Control::default(),
+                pen: (0, [0.0; 2]),
+                pen_away: 0.0,
+                rotated: None,
+                side_width: SCREEN_WIDTH,
+                full: false,
+                full_since: 0.0,
+                before_full: egui::Vec2::ZERO,
+                place_before_full: None,
+                filled: egui::Vec2::ZERO,
+                fill_wanted: false,
+                settle_until: 0.0,
                 screen_texture: None,
                 tray,
                 hide_in: if hidden && tray { 2 } else { 0 },
