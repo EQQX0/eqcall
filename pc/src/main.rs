@@ -130,6 +130,11 @@ struct EqCall {
     /// The phone picked by hand, by its adb serial.
     phone: Option<String>,
     music_problem: Option<String>,
+    /// Hearing yourself, and why that didn't start.
+    voice_test: Option<session::VoiceTest>,
+    test_problem: Option<String>,
+    /// The unfolded voice mixer was drawn: without it, the test stops.
+    mixer_seen: bool,
     /// What the three level bars show now.
     levels: [f32; 3],
     board: SharedBoard,
@@ -371,7 +376,10 @@ impl EqCall {
     fn voice_mixer(&mut self, ui: &mut egui::Ui) {
         let mut settings = *self.settings.lock().unwrap_or_else(|e| e.into_inner());
         let mut voice = settings.voice;
-        let done = voice_ui::show(ui, &mut voice);
+        let testing = self.voice_test.is_some();
+        let shown = voice_ui::show(ui, &mut voice, testing, self.test_problem.as_deref());
+        let done = shown.save;
+        self.mixer_seen = shown.open;
         if voice != settings.voice || done {
             settings.voice = voice;
             share_audio::set_voice(voice);
@@ -379,6 +387,20 @@ impl EqCall {
             // Saved once a slider is let go, not all the way along.
             if done {
                 self.settings_problem = settings.save().err();
+            }
+        }
+
+        let (mic, speakers) = (self.session.mic(), self.session.speakers());
+        // The mic or speakers were changed while testing: carry on with those.
+        let moved = self.voice_test.as_ref().is_some_and(|t| t.mic != mic || t.speakers != speakers);
+        if shown.test && testing {
+            self.voice_test = None;
+        } else if shown.test || moved {
+            self.voice_test = None;
+            self.test_problem = None;
+            match session::VoiceTest::start(mic, speakers) {
+                Ok(test) => self.voice_test = Some(test),
+                Err(why) => self.test_problem = Some(why),
             }
         }
     }
@@ -943,7 +965,8 @@ impl eframe::App for EqCall {
         if keep && !QUIT.load(Ordering::Acquire) && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::hide();
-            // Nobody is watching it.
+            // Nobody is watching it, or there to stop the voice test.
+            self.voice_test = None;
             if self.screen_open {
                 self.toggle_screen(ui.ctx(), None);
             }
@@ -956,6 +979,10 @@ impl eframe::App for EqCall {
             } else {
                 ui.ctx().request_repaint();
             }
+        }
+        // Folded away, or on another page: stop playing your voice.
+        if !std::mem::take(&mut self.mixer_seen) {
+            self.voice_test = None;
         }
         let found = self.found.clone();
         let found = found.lock().unwrap_or_else(|e| e.into_inner());
@@ -1303,6 +1330,9 @@ fn main() -> eframe::Result {
                 found,
                 phone: None,
                 music_problem: None,
+                voice_test: None,
+                test_problem: None,
+                mixer_seen: false,
                 levels: [0.0; 3],
                 pictures: Pictures::load(&cc.egui_ctx),
                 links,

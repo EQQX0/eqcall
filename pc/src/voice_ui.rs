@@ -6,16 +6,29 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::{
-    CYAN, GROUND, INK, LIME, PANEL, RAISED, SOFT,
+    CYAN, GROUND, INK, LIME, PANEL, RAISED, RED, SOFT,
     voice::{self, Knob, Voice},
 };
 
 const DIM: Color32 = Color32::from_gray(90);
 const KNOB: f32 = 7.0;
 
-/// Draws the mixer and changes `voice`. True when there's something to save.
-pub fn show(ui: &mut egui::Ui, voice: &mut Voice) -> bool {
+/// What happened while the mixer was drawn.
+#[derive(Default)]
+pub struct Shown {
+    /// There's a change to save.
+    pub save: bool,
+    /// The voice test button was clicked.
+    pub test: bool,
+    /// The mixer is unfolded.
+    pub open: bool,
+}
+
+/// Draws the mixer and changes `voice`. `testing` is whether you're hearing
+/// yourself now, and `problem` why the last try didn't work.
+pub fn show(ui: &mut egui::Ui, voice: &mut Voice, testing: bool, problem: Option<&str>) -> Shown {
     let mut done = false;
+    let mut shown = Shown::default();
     egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::CollapsingHeader::new(RichText::new("Voice mixer").size(16.0).strong().color(CYAN)).show_unindented(
@@ -24,6 +37,15 @@ pub fn show(ui: &mut egui::Ui, voice: &mut Voice) -> bool {
                 ui.label(RichText::new("How your friends hear you while the party is on this PC.").color(SOFT));
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                shown.open = true;
+                let (label, fill, ink) = if testing { ("Stop test", LIME, GROUND) } else { ("Test voice", RAISED, INK) };
+                let test = egui::Button::new(RichText::new(label).strong().color(ink)).fill(fill).corner_radius(10);
+                shown.test = ui.add_sized([ui.available_width(), 36.0], test).clicked();
+                let hint = "Hear yourself as your friends get it. Use headphones, or you'll get an echo.";
+                ui.label(RichText::new(hint).size(12.0).color(SOFT));
+                if let Some(why) = problem {
+                    ui.label(RichText::new(why).color(RED));
+                }
                 done |= equaliser(ui, voice);
                 ui.columns(2, |columns| {
                     done |= filter(&mut columns[0], "HIGH-PASS", "Cuts rumble below this pitch: desk bumps, fans, traffic.", &mut voice.high_pass, voice::HIGH_PASS_HZ, "Hz");
@@ -46,7 +68,8 @@ pub fn show(ui: &mut egui::Ui, voice: &mut Voice) -> bool {
             },
         );
     });
-    done
+    shown.save = done;
+    shown
 }
 
 /// The box one filter sits in.

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{adb, core::CALLS_AUDIO_RATE, platform, share_audio};
+use crate::{adb, core::CALLS_AUDIO_RATE, platform, share_audio, voice::Chain};
 
 const PARTY_APP: &str = "com.scee.psxandroid";
 const HELPER: &[u8] = include_bytes!("../helper.jar");
@@ -209,6 +209,27 @@ impl Session {
                 _ => return Err("The phone stopped. Check the cable or Wi-Fi.".into()),
             }
         }
+    }
+}
+
+/// Your own voice on this PC's speakers, through the voice mixer, until
+/// dropped. It takes the same microphone and speakers as the party.
+pub struct VoiceTest {
+    _recorder: platform::audio_in::Recorder,
+    pub mic: Option<String>,
+    pub speakers: Option<String>,
+}
+
+impl VoiceTest {
+    pub fn start(mic: Option<String>, speakers: Option<String>) -> Result<Self, String> {
+        let player = play(speakers.clone())?;
+        let mut chain = Chain::default();
+        let recorder = platform::audio_in::Recorder::start(mic.clone(), CALLS_AUDIO_RATE, move |mut pcm| {
+            share_audio::preview(&mut chain, &mut pcm);
+            player.push(pcm);
+        })
+        .map_err(|e| format!("Can't use the microphone: {e}"))?;
+        Ok(VoiceTest { _recorder: recorder, mic, speakers })
     }
 }
 

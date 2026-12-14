@@ -157,9 +157,10 @@ pub fn meter(pcm: &[u8]) -> f32 {
     ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
 
-/// Where a level bar turns yellow and then red: -20 and -9 dB, as in OBS.
-const YELLOW_FROM: f32 = 1.0 - 20.0 / -FLOOR_DB;
-const RED_FROM: f32 = 1.0 - 9.0 / -FLOOR_DB;
+/// Where a level bar turns yellow and then red: -12 dB, and -3 dB where the
+/// sound is close to distorting.
+const YELLOW_FROM: f32 = 1.0 - 12.0 / -FLOOR_DB;
+const RED_FROM: f32 = 1.0 - 3.0 / -FLOOR_DB;
 
 /// The green, yellow and red parts of a bar filled to `level`: each from and
 /// to, empty when `to` isn't past `from`.
@@ -169,6 +170,15 @@ pub fn bar_parts(level: f32) -> [(f32, f32); 3] {
 
 pub fn set_voice(voice: Voice) {
     lock(&VOICE).voice = voice;
+}
+
+/// Your voice as the party gets it, without the shared app, for hearing it
+/// yourself. `chain` is the test's own, so it leaves the party's alone.
+pub fn preview(chain: &mut Chain, mic: &mut [u8]) {
+    chain.voice = lock(&VOICE).voice;
+    chain.process(mic);
+    scale(mic, mic_volume());
+    note(Source::Mic, mic);
 }
 
 fn note(source: Source, pcm: &[u8]) {
@@ -310,9 +320,9 @@ mod tests {
     #[test]
     fn a_level_bar_is_green_then_yellow_then_red() {
         let filled = |sample| bar_parts(meter(&pcm(sample))).map(|(from, to)| to > from);
-        assert_eq!(filled(1_000), [true, false, false], "-30 dB");
-        assert_eq!(filled(6_000), [true, true, false], "-15 dB");
-        assert_eq!(filled(23_197), [true, true, true], "-3 dB");
+        assert_eq!(filled(6_000), [true, false, false], "-15 dB");
+        assert_eq!(filled(18_400), [true, true, false], "-5 dB: talking into a loud mic");
+        assert_eq!(filled(29_200), [true, true, true], "-1 dB");
     }
 
     #[test]
@@ -323,6 +333,23 @@ mod tests {
         speak(&mut mic);
         set_voice(Voice::default());
         assert_eq!(mic, pcm(0), "under the gate");
+    }
+
+    #[test]
+    fn testing_your_voice_gives_what_the_party_would_get() {
+        let _turn = lock(&MIXER);
+        let was = mic_volume();
+        set_mic_volume(200);
+        let mut chain = Chain::default();
+        set_voice(Voice { gate: Knob { on: true, value: -26 }, ..Voice::default() });
+        let mut room = pcm(300);
+        preview(&mut chain, &mut room);
+        assert_eq!(room, pcm(0), "under the gate");
+        set_voice(Voice::default());
+        let mut word = pcm(1_000);
+        preview(&mut chain, &mut word);
+        set_mic_volume(was);
+        assert_eq!(word, pcm(2_000), "at the mic's volume");
     }
 
     #[test]
