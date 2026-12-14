@@ -16,6 +16,8 @@ const PREBUFFER: usize = 640;
 const MOST: usize = 3200;
 /// The volume sharing starts at, in percent: under the voice.
 const VOLUME: u32 = 30;
+/// The most the music can be turned up: some apps play very quietly.
+pub const MUSIC_LOUDEST: u32 = 1000;
 
 /// The shared app's sound on its way into the microphone's (16-bit mono PCM).
 #[derive(Debug, Default)]
@@ -43,7 +45,7 @@ impl Mix {
                 return;
             };
             let mixed =
-                i32::from(i16::from_le_bytes(*sample)) + i32::from(app) * volume.min(100) as i32 / 100;
+                i32::from(i16::from_le_bytes(*sample)) + i32::from(app) * volume.min(MUSIC_LOUDEST) as i32 / 100;
             *sample = (mixed.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
         }
     }
@@ -248,7 +250,7 @@ pub fn volume() -> u32 {
 }
 
 pub fn set_volume(percent: u32) {
-    *lock(&LEVEL) = percent.min(100);
+    *lock(&LEVEL) = percent.min(MUSIC_LOUDEST);
 }
 
 /// Adds the shared app's sound to a piece of the microphone's, if one is shared.
@@ -289,6 +291,19 @@ mod tests {
         // Normal speech peaks, 3 dB under full scale.
         assert!(!too_loud(meter(&pcm(23_197))));
         assert!(too_loud(meter(&pcm(i16::MAX))));
+    }
+
+    #[test]
+    fn music_can_be_turned_up_ten_times_without_wrapping() {
+        let added = |sample: i16| {
+            let mut mix = Mix::default();
+            mix.push(&pcm(sample).repeat(8));
+            let mut mic = pcm(0);
+            mix.add(&mut mic, 1000);
+            i16::from_le_bytes([mic[0], mic[1]])
+        };
+        assert_eq!(added(1000), 10_000);
+        assert_eq!(added(10_000), i16::MAX, "held at full scale");
     }
 
     #[test]

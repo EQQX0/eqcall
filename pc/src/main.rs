@@ -350,7 +350,7 @@ impl EqCall {
                 }
                 ui.add_space(8.0);
                 let mut volume = share_audio::volume();
-                if fader(ui, "Music", music_level, &mut volume, 100) {
+                if fader(ui, "Music", music_level, &mut volume, share_audio::MUSIC_LOUDEST) {
                     share_audio::set_volume(volume);
                 }
                 ui.add_space(8.0);
