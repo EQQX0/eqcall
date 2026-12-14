@@ -10,6 +10,7 @@ mod platform;
 mod session;
 mod settings;
 mod share_audio;
+mod shortcuts;
 
 use std::{
     sync::{Arc, Mutex},
@@ -18,7 +19,7 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::{core::AudioOutputDevice, session::Session, session::Status, share_audio::App, share_audio::Source};
+use crate::{core::AudioOutputDevice, shortcuts::Action, shortcuts::SharedBoard, session::Session, session::Status, share_audio::App, share_audio::Source};
 
 const GROUND: Color32 = Color32::from_rgb(0x0E, 0x11, 0x16);
 const PANEL: Color32 = Color32::from_rgb(0x17, 0x1B, 0x22);
@@ -50,6 +51,9 @@ struct EqCall {
     music_problem: Option<String>,
     /// What the three level bars show now.
     levels: [f32; 3],
+    board: SharedBoard,
+    /// The serial the party shortcut moves it from.
+    target: Arc<Mutex<Option<String>>>,
 }
 
 fn look_around(found: Arc<Mutex<Found>>, ctx: egui::Context) {
@@ -182,7 +186,7 @@ impl EqCall {
                 }
                 ui.add_space(8.0);
                 let muted = share_audio::muted();
-                if foot(ui, if muted { "Muted (M)" } else { "Mute (M)" }, muted, true) {
+                if foot(ui, if muted { "Muted" } else { "Mute" }, muted, true) {
                     share_audio::set_muted(!muted);
                 }
             });
@@ -217,6 +221,50 @@ impl EqCall {
         self.music_problem = None;
     }
 
+    /// The two keys of each shortcut; clicking one changes it.
+    fn shortcut_card(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new().fill(PANEL).corner_radius(16).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut board = shortcuts::lock(&self.board);
+            ui.label(RichText::new("Shortcuts").size(16.0).strong().color(INK));
+            egui::Grid::new("shortcuts").min_col_width(0.0).spacing([10.0, 8.0]).show(ui, |ui| {
+                for action in Action::ALL {
+                    ui.label(RichText::new(action.label()).color(SOFT));
+                    for (part, key) in board.shortcuts.get(action).into_iter().enumerate() {
+                        if part == 1 {
+                            ui.label(RichText::new("+").color(SOFT));
+                        }
+                        let changing = board.changing == Some((action, part));
+                        let (text, fill, ink) = if changing {
+                            ("Press a key".to_owned(), LIME, GROUND)
+                        } else {
+                            (shortcuts::name(key), RAISED, INK)
+                        };
+                        let button = egui::Button::new(RichText::new(text.clone()).color(ink))
+                            .fill(fill)
+                            .corner_radius(8)
+                            .min_size([110.0, 32.0].into());
+                        let response = ui.add(button);
+                        response.widget_info(|| {
+                            let which = if part == 0 { "first" } else { "second" };
+                            let label = format!("{} {which} key: {text}", action.label());
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                        });
+                        if response.clicked() {
+                            board.changing = Some((action, part));
+                            board.problem = None;
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            match &board.problem {
+                Some(why) => ui.label(RichText::new(why).color(RED)),
+                None => ui.label(RichText::new("Click a key to change it. Esc cancels.").color(SOFT)),
+            };
+        });
+    }
+
     /// Takes the newest levels; a bar falls in two thirds of a second.
     fn follow_levels(&mut self, seconds: f32) {
         let sources = [Source::Friends, Source::Mic, Source::Music];
@@ -232,18 +280,17 @@ impl eframe::App for EqCall {
         let found = found.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.session.status();
         self.follow_levels(ui.input(|i| i.stable_dt).min(0.1));
-        if ui.input(|i| i.key_pressed(egui::Key::M)) {
-            share_audio::set_muted(!share_audio::muted());
-        }
         let picked = found
             .phones
             .iter()
             .find(|p| Some(&p.serial) == self.phone.as_ref())
             .or(found.phones.first())
             .cloned();
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = picked.as_ref().map(|p| p.serial.clone());
 
         egui::Frame::new().fill(GROUND).inner_margin(20).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("EQcall").size(26.0).strong().color(INK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -301,6 +348,9 @@ impl eframe::App for EqCall {
             });
             ui.add_space(16.0);
             self.mixer(ui, &found);
+            ui.add_space(12.0);
+            self.shortcut_card(ui);
+            });
         });
         let moving = status == Status::Live
             || share_audio::shared().is_some()
@@ -314,10 +364,29 @@ impl eframe::App for EqCall {
     }
 }
 
+/// Does what a shortcut says, even while the window is minimized.
+fn watch_shortcuts(board: SharedBoard, session: Session, target: Arc<Mutex<Option<String>>>, ctx: egui::Context) {
+    let repaint = ctx.clone();
+    shortcuts::watch(
+        board,
+        move |action| match action {
+            Action::Mic => share_audio::set_muted(!share_audio::muted()),
+            Action::Friends => share_audio::set_friends_muted(!share_audio::friends_muted()),
+            Action::Music => share_audio::stop(),
+            Action::Party => {
+                let serial = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let ctx = ctx.clone();
+                session.toggle(serial, move || ctx.request_repaint());
+            }
+        },
+        move || repaint.request_repaint(),
+    );
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([580.0, 620.0])
+            .with_inner_size([580.0, 790.0])
             .with_min_inner_size([520.0, 600.0]),
         ..Default::default()
     };
@@ -328,8 +397,15 @@ fn main() -> eframe::Result {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             let found = Arc::new(Mutex::new(Found::default()));
             look_around(found.clone(), cc.egui_ctx.clone());
+            let session = Session::default();
+            let board = SharedBoard::default();
+            shortcuts::lock(&board).shortcuts = shortcuts::Shortcuts::load();
+            let target = Arc::new(Mutex::new(None));
+            watch_shortcuts(board.clone(), session.clone(), target.clone(), cc.egui_ctx.clone());
             Ok(Box::new(EqCall {
-                session: Session::default(),
+                session,
+                board,
+                target,
                 found,
                 phone: None,
                 music_problem: None,

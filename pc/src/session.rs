@@ -88,6 +88,15 @@ impl Session {
         });
     }
 
+    /// Moves the party here, or sends it back if it's here already.
+    pub fn toggle(&self, serial: Option<String>, changed: impl Fn() + Send + 'static) {
+        match (self.status(), serial) {
+            (Status::Connecting | Status::Live, _) => self.stop(),
+            (_, Some(serial)) => self.start(serial, changed),
+            (_, None) => {}
+        }
+    }
+
     /// Sends the party's sound back to the phone.
     pub fn stop(&self) {
         let mut inner = self.inner();
